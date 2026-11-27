@@ -1,0 +1,132 @@
+# dev-accel 架构与方案设计（草案）
+
+本文档用于新项目启动前的目标对齐、架构设计与调研清单整理，不绑定最终代码细节。
+
+---
+
+## 1. 总体架构
+
+采用 **“统一调度内核 + 分生态接入层 + 安全接管层”** 的三层结构：
+
+```text
++-------------------------------------------------------------------+
+|                        统一调度内核 (Core)                         |
+|  - 候选池管理（远程清单刷新 / 本地缓存 / 内置兜底 / 去重）            |
+|  - 能力分类（GitHub 下载 / Git Clone / Docker Registry / ...）      |
+|  - 本机探活、测速评分、加权优选、故障冷却与自动补位                  |
+|  - 直连测速与直连优先策略                                          |
++-------------------------------------------------------------------+
+         │                        │                        │
+         ▼                        ▼                        ▼
++------------------+    +--------------------+    +-----------------+
+| GitHub / winget  |    |   Git Clone 接入   |    |  Docker 接入    |
+|  PAC + 白名单    |    |  本地代理 / 配置   |    | 本地 HTTP       |
+|  TLS MITM 改写   |    |  (无 Auth 才加速)  |    | Registry 网关   |
++------------------+    +--------------------+    +-----------------+
+         │                        │                        │
+         └────────────────────────┴────────────────────────┘
+                                  ▼
++-------------------------------------------------------------------+
+|                   环境接管与恢复层 (Env & Watchdog)                |
+|  - 多实例锁 + 状态快照 (state.json) + 独立看门狗进程                |
+|  - 仅在配置仍等于本程序写入值时还原，避免覆盖用户手工修改            |
++-------------------------------------------------------------------+
+```
+
+---
+
+## 2. 分生态接入方案
+
+### 2.1 GitHub 下载与 `winget`（沿用 `winget-accel` 成熟方案）
+
+- **接入方式**：本地 HTTPS 代理 + 动态 PAC（`http://127.0.0.1:<port>/pac`）+ `winget` 切换 `wininet`。
+- **证书策略**：两级本地 CA（RSA 根证书 + 带 `Name Constraints` 的中间 CA），仅允许签发白名单域名（`github.com`、`objects.githubusercontent.com`、`codeload.github.com`、`release-assets.githubusercontent.com`）。
+- **路径分流**：仅改写 `/releases/download/`、`/archive/`、`/raw/`、`/blob/` 等下载路径，普通页面原样转发。
+
+### 2.2 Git 公开仓库 `clone` / `fetch`（主推方案 A）
+
+经本机实测（详见 [docs/research.md](research.md)），Git for Windows 默认启用 `http.sslbackend = schannel`（信任 Windows 系统证书存储），且用户常配置 `gh auth git-credential` 等凭证助手。因此**主推方案 A（复用本地代理）**：
+
+- **方案 A：复用本地代理（支持流式 POST，主推）**
+  - 放开 `POST /<owner>/<repo>.git/git-upload-pack` 的流式请求体转发。
+  - **硬性安全规则**：检测到 `Authorization` / `Cookie` 头，或请求为 `git-receive-pack`（push）时，**强制直连**，绝不经过公共加速站。
+  - 候选池单独标记支持 `git-upload-pack` 的加速站（实测存在仅支持下载、甚至能过 `GET info/refs` 但 `POST git-upload-pack` 失败的节点，需结合运行期失败降级）。
+  - 客户端侧仅写入精准范围的 `http.https://github.com.proxy`，不修改用户 `credential.helper`，对私有仓库和 SSH 零干扰。
+
+- **方案 B：动态管理 Git `url.<mirror>.insteadOf`（备选/免 MITM）**
+  - 不拦截 TLS，直接将本地 HTTP 反向代理地址或优选后的加速站前缀写入 Git 配置；作为后续不愿安装本地 CA 用户的可选降级模式。
+
+### 2.3 Docker 镜像拉取（免 MITM）
+
+- **接入方式**：在本地启动一个轻量 **HTTP Registry v2 反向代理**（例如 `http://127.0.0.1:5000`），将 `registry-mirrors` 指向该本地地址。
+- **工作流与协议细节（已实测验证）**：
+  1. 本地网关对本机 Docker Daemon 统一暴露免认证接口（`/v2/` 直接返回 `200 OK`），并在后台按上游节点独立维护 Bearer Token 缓存（兼容 `401` 自有 realm 与 `200` 免 Token 两类镜像源），实现上游无缝故障切换。
+  2. 转发请求与后台探活必须透传/携带标准 Docker `User-Agent`（部分镜像源对非 Docker UA 直接返回 `403`）。
+  3. 转发 `/blobs/` 请求遇到上游 `302`/`307` 重定向到对象存储预签名 URL 时，必须**显式剥离 `Authorization` 头**（或直接将 `302` 透传给 Docker Daemon），避免对象存储返回 `403`。
+  4. 镜像层 digest 仍由 Docker 引擎自行校验。
+- **优势**：
+  - 完全不需要 MITM 和根证书注入；
+  - 无需频繁重启 Docker Daemon 即可在后台动态切换上游加速站。
+- **需注意的 Windows 特殊点**：Docker Desktop 运行在 WSL2 中，需在安装有 Docker Desktop 的环境中验证从 WSL2 访问宿主机本地端口的连通性（`host.docker.internal` vs 宿主机监听绑定策略）以及 `daemon.json` 的安全读写方式。
+
+### 2.4 其他开发者生态（轻量扩展边界）
+
+为了避免项目偏离为大而全的静态换源脚本合集，对本身具备稳定官方镜像协议的生态明确如下边界：
+
+- **纯环境变量型（可作为内置轻量开关）**：如 `HF_ENDPOINT`（Hugging Face）、`RUSTUP_DIST_SERVER` / `RUSTUP_UPDATE_ROOT`、`GOPROXY`、`ELECTRON_MIRROR`、`PLAYWRIGHT_DOWNLOAD_HOST`、`UV_INDEX_URL` 等。通过 Windows `HKCU\Environment` 安全读写并支持一键还原，零解析风险。
+- **重配置文件型（不做自动改写）**：如 Maven `settings.xml`、Gradle、`npmrc`、`cargo/config.toml`、`pip.ini` 等，仅可在 Web 面板提供本机测速结果与一键复制配置建议，不直接修改用户配置文件。
+
+---
+
+## 3. 界面与交互设计（系统托盘 + 内置 Web 面板）
+
+为兼顾普通用户的开箱即用体验与 Rust 单文件、低依赖的工程优势，一期采用 **“Windows 系统托盘 + 内置 Web 面板”**，并与核心调度内核通过本地 HTTP API 解耦：
+
+- **系统托盘（常驻后台）**
+  - 使用 `tray-icon` 或 Win32 API 提供右下角托盘图标，不占用控制台黑框。
+  - 右键菜单：显示当前状态（测速中 / 运行中）、各生态快捷开关（GitHub / Git / Docker）、打开管理面板、运行体检、安全退出并还原系统配置。
+- **内置 Web 面板**
+  - 复用本地已监听的 Hyper HTTP 服务（`127.0.0.1:<port>/ui`），前端静态资源直接通过 `include_str!` 编译进单个 exe，不引入 Electron 或 WebView2 依赖。
+  - 面板功能：各生态运行状态卡片、候选加速站实时延迟/评分列表、直连探测结果、实时日志流与配置切换。
+  - **本地接口安全**：控制类 API（如切换开关、修改配置）仅监听 `127.0.0.1`，并校验启动时生成的随机 Token 与 `Host`/`Origin` 头，防止本地 CSRF。
+- **CLI 兼容与演进**
+  - 保留纯命令行模式（如 `--no-ui`、`--doctor`、`--no-env`），便于自动化测试和终端用户使用。
+  - 由于 UI 与内核完全通过本地 API 通信，后续如需独立桌面窗口，可直接外包一层 Tauri 壳而无需重写后端。
+
+---
+
+## 4. 安全边界
+
+1. **绝不做全局代理**：不修改系统全局 `ProxyServer`，不接管白名单以外的任意网站。
+2. **绝不代理敏感凭证**：任何带 `Authorization`、`Cookie`、私密 Token 的请求不得发送给第三方公共加速站。
+3. **严格依赖客户端校验**：只加速客户端自带强哈希校验的公开只读资产。
+4. **最小监听面**：默认仅监听本机回环地址（如 `127.0.0.1`），若因 WSL2/Docker 需要扩大监听范围，必须有明确的访问控制与说明。
+
+---
+
+## 5. 建议的分阶段路线图
+
+- **Phase 1：统一调度内核搭建**
+  - 初始化 Rust 工程骨架，定义候选池数据结构（按能力标签分类：`github-release`、`github-raw`、`git-clone`、`docker-registry`）。
+  - 实现防假阳性内容探活、吞吐/延迟综合评分、加权优选、故障冷却与直连优先策略。
+- **Phase 2：MVP 实现（GitHub 下载 + Git Clone）**
+  - 复用 `winget-accel` 的 Rust + Tokio + Hyper 技术栈与两级 `Name Constraints` 本地 CA。
+  - 补齐 `git-upload-pack` 流式 POST 转发、敏感凭证强制直连保护，以及 `http.https://github.com.proxy` 安全接管与看门狗恢复。
+- **Phase 3：Docker 本地 Registry 网关**
+  - 实现 `/v2/` 反向代理、后台统一 Token 代持、标准 Docker UA 透传、`302` 剥离 `Authorization` 与多上游故障切换。
+  - 在装有 Docker Desktop (WSL2) 的环境中完成网络连通性与 `daemon.json` 接管联调。
+- **Phase 4：系统托盘、内置 Web 面板与轻量扩展**
+  - 暴露本地控制/状态 API，完成系统托盘菜单、Web 面板（状态/节点测速/实时日志）、体检工具（`--doctor`）。
+  - 按需附加纯环境变量型轻量开关（如 `HF_ENDPOINT`、`RUSTUP_*`、`GOPROXY`、`ELECTRON_MIRROR`）及包管理器测速建议。
+
+---
+
+## 6. 调研结论与剩余待确认项
+
+详细实测数据见 [docs/research.md](research.md)。
+
+- [x] **Git 接入选型**：确认主推方案 A（`http.https://github.com.proxy` + `schannel` + 凭证直连保护）。
+- [x] **Docker Registry v2 协议细节**：已实测确认统一代持上游 Bearer Token、保持标准 Docker UA、`302` 剥离 `Authorization` 头三条关键规则。
+- [x] **探活防假阳性与能力细分**：已确认不能仅判 `HTTP 200`，必须校验内容特征/最小字节数，并按 `github-release` / `github-raw` / `git-clone` / `docker-registry` 分别打标与评分。
+- [ ] **Docker WSL2 网络**：待在装有 Docker Desktop 的环境中实测 `127.0.0.1` vs `host.docker.internal` 及 `insecure-registries` 需求。
+- [ ] **远程候选池托管与更新机制**：设计远程 JSON 清单格式与自举刷新方式（通过自身可用加速源拉取）。
