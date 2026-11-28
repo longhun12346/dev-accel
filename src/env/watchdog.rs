@@ -1,5 +1,7 @@
 use crate::env::git::restore_git_github_proxy;
+use crate::env::runtime::{default_app_data_dir, default_runtime_path};
 use crate::env::state::EnvStateSnapshot;
+use crate::env::winget::{default_winget_settings_path, restore_winget_downloader};
 use crate::env::wininet::restore_pac_url;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -9,10 +11,7 @@ use tracing::{info, warn};
 
 /// 默认状态快照路径（位于用户本地应用数据目录）
 pub fn default_state_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("dev-accel").join("state.json")
+    default_app_data_dir().join("state.json")
 }
 
 /// 启动独立看门狗子进程，监控主进程存活并在异常崩溃时按 `state.json` 安全还原配置
@@ -50,15 +49,18 @@ pub fn run_watchdog_loop(target_pid: u32, state_path: &Path) -> Result<()> {
             let _ = std::fs::remove_file(state_path);
         }
     }
+    let _ = std::fs::remove_file(default_runtime_path());
     Ok(())
 }
 
 /// 按快照安全还原所有接管项（仅还原当前值仍等于程序写入值的配置）
 pub fn restore_snapshot(snapshot: &EnvStateSnapshot) {
+    let wg_path = default_winget_settings_path();
     for entry in &snapshot.entries {
         let res = match entry.key.as_str() {
             "git:http.https://github.com.proxy" => restore_git_github_proxy(entry),
             "wininet:AutoConfigURL" => restore_pac_url(entry),
+            "winget:network.downloader" => restore_winget_downloader(&wg_path, entry),
             _ => continue,
         };
         match res {
@@ -70,7 +72,7 @@ pub fn restore_snapshot(snapshot: &EnvStateSnapshot) {
 }
 
 #[cfg(windows)]
-fn is_process_alive(pid: u32) -> bool {
+pub fn is_process_alive(pid: u32) -> bool {
     // 使用 tasklist 精准过滤 PID，避免引入额外 Win32 FFI 依赖
     let filter = format!("PID eq {pid}");
     Command::new("tasklist")
@@ -84,6 +86,6 @@ fn is_process_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_process_alive(pid: u32) -> bool {
+pub fn is_process_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }

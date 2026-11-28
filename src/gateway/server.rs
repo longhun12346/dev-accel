@@ -1,13 +1,19 @@
 use crate::core::model::Capability;
 use crate::core::scheduler::Scheduler;
 use crate::env::ca::LocalCaBundle;
+use crate::env::manager::EnvManager;
+use crate::env::runtime::default_app_data_dir;
 use crate::gateway::docker::DockerGateway;
 use crate::gateway::github::{decide_github_route, RouteDecision};
 use crate::gateway::pac::generate_pac_script;
 use crate::gateway::tls::TlsCertCache;
+use crate::gateway::traffic::TrafficLog;
 use crate::ui::web::INDEX_HTML;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use futures_util::TryStreamExt;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::Frame;
 use hyper::header::{HeaderName, HeaderValue, CONTENT_TYPE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -23,6 +29,22 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
+pub type GatewayBody = BoxBody<Bytes, std::io::Error>;
+
+fn full_body(bytes: Bytes) -> GatewayBody {
+    Full::new(bytes)
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+fn stream_from_reqwest(resp: reqwest::Response) -> GatewayBody {
+    let stream = resp
+        .bytes_stream()
+        .map_ok(Frame::data)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
+    StreamBody::new(stream).boxed()
+}
+
 /// 统一本地网关服务：
 /// - `CONNECT <host>:<port>`：白名单 GitHub 域名进入 TLS MITM 加速，非白名单域名直接 TCP 透传
 /// - `GET /ui`：内置单文件 Web 管理面板
@@ -35,6 +57,8 @@ use tracing::{debug, info, warn};
 pub struct GatewayServer {
     scheduler: Arc<Scheduler>,
     docker: Arc<DockerGateway>,
+    env_mgr: Arc<EnvManager>,
+    traffic: Arc<TrafficLog>,
     http_client: Client,
     tls_cache: Arc<TlsCertCache>,
     listen_port: u16,
@@ -45,11 +69,14 @@ impl GatewayServer {
     pub fn new(scheduler: Arc<Scheduler>, listen_port: u16) -> anyhow::Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let docker = Arc::new(DockerGateway::new(Arc::clone(&scheduler))?);
+        let env_mgr = Arc::new(EnvManager::new(listen_port));
+        let traffic = Arc::new(TrafficLog::new());
         let http_client = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(120))
             .build()?;
-        let ca = LocalCaBundle::generate()?;
+        let ca_dir = default_app_data_dir().join("ca");
+        let ca = LocalCaBundle::load_or_generate(&ca_dir)?;
         let tls_cache = Arc::new(TlsCertCache::new(ca));
 
         let token_bytes: [u8; 16] = rand::thread_rng().gen();
@@ -58,11 +85,17 @@ impl GatewayServer {
         Ok(Self {
             scheduler,
             docker,
+            env_mgr,
+            traffic,
             http_client,
             tls_cache,
             listen_port,
             api_token,
         })
+    }
+
+    pub fn env_manager(&self) -> Arc<EnvManager> {
+        Arc::clone(&self.env_mgr)
     }
 
     pub fn api_token(&self) -> &str {
@@ -100,7 +133,7 @@ impl GatewayServer {
     async fn dispatch(
         self: Arc<Self>,
         req: Request<hyper::body::Incoming>,
-    ) -> Response<Full<Bytes>> {
+    ) -> Response<GatewayBody> {
         if req.method() == Method::CONNECT {
             return self.handle_connect(req);
         }
@@ -112,46 +145,28 @@ impl GatewayServer {
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/html; charset=utf-8")
-                .body(Full::new(Bytes::from_static(INDEX_HTML.as_bytes())))
+                .body(full_body(Bytes::from_static(INDEX_HTML.as_bytes())))
                 .unwrap();
         }
 
         if path == "/api/status" && method == Method::GET {
             let caps = self.scheduler.status_snapshot().await;
-            let payload = serde_json::json!({ "capabilities": caps });
+            let env = self.env_mgr.status().await;
+            let traffic = self.traffic.recent(60).await;
+            let payload = serde_json::json!({
+                "capabilities": caps,
+                "env": env,
+                "traffic": traffic
+            });
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/json; charset=utf-8")
-                .body(Full::new(Bytes::from(payload.to_string())))
+                .body(full_body(Bytes::from(payload.to_string())))
                 .unwrap();
         }
 
-        if path == "/api/probe" && method == Method::POST {
-            let provided = req
-                .headers()
-                .get("x-dev-accel-token")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if provided != self.api_token {
-                return Response::builder()
-                    .status(StatusCode::FORBIDDEN)
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Full::new(Bytes::from_static(br#"{"error":"invalid token"}"#)))
-                    .unwrap();
-            }
-            for cap in [
-                Capability::GithubRelease,
-                Capability::GithubRaw,
-                Capability::GitClone,
-                Capability::DockerRegistry,
-            ] {
-                let _ = self.scheduler.probe_capability(cap, 8).await;
-            }
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
-                .unwrap();
+        if path.starts_with("/api/") && method == Method::POST {
+            return self.handle_control_api(req).await;
         }
 
         if path == "/pac" {
@@ -159,7 +174,7 @@ impl GatewayServer {
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/x-ns-proxy-autoconfig")
-                .body(Full::new(Bytes::from(pac)))
+                .body(full_body(Bytes::from(pac)))
                 .unwrap();
         }
 
@@ -167,12 +182,19 @@ impl GatewayServer {
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from_static(br#"{"status":"ok"}"#)))
+                .body(full_body(Bytes::from_static(br#"{"status":"ok"}"#)))
                 .unwrap();
         }
 
         if path == "/v2" || path.starts_with("/v2/") {
-            return self.docker.handle_request(req).await;
+            let uri_str = req.uri().path().to_string();
+            let method_str = method.as_str().to_string();
+            let resp = self.docker.handle_request(req).await;
+            let status = resp.status().as_u16();
+            self.traffic
+                .push(&method_str, uri_str, "docker-gateway", status < 400, status, "registry-v2")
+                .await;
+            return resp.map(|b| b.map_err(|never| match never {}).boxed());
         }
 
         if path.starts_with("/gh/") {
@@ -182,22 +204,89 @@ impl GatewayServer {
         Response::builder()
             .status(StatusCode::NOT_FOUND)
             .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Full::new(Bytes::from_static(
+            .body(full_body(Bytes::from_static(
                 b"dev-accel gateway: use /ui, /pac, /health, /v2/... or /gh/https://github.com/...",
             )))
             .unwrap()
     }
 
+    async fn handle_control_api(&self, req: Request<hyper::body::Incoming>) -> Response<GatewayBody> {
+        let provided = req
+            .headers()
+            .get("x-dev-accel-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if provided != self.api_token {
+            return json_response(StatusCode::FORBIDDEN, serde_json::json!({"error": "invalid token"}));
+        }
+
+        let path = req.uri().path().to_string();
+        let body_bytes = req
+            .into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        let body_json: serde_json::Value =
+            serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
+
+        let result: anyhow::Result<()> = match path.as_str() {
+            "/api/probe" => {
+                for cap in [
+                    Capability::GithubRelease,
+                    Capability::GithubRaw,
+                    Capability::GitClone,
+                    Capability::DockerRegistry,
+                ] {
+                    let _ = self.scheduler.probe_capability(cap, 8).await;
+                }
+                Ok(())
+            }
+            "/api/ca/install" => self.env_mgr.install_ca(),
+            "/api/ca/uninstall" => {
+                let _ = self.env_mgr.restore_all().await;
+                self.env_mgr.uninstall_ca()
+            }
+            "/api/env/recommended" => self.env_mgr.enable_recommended().await,
+            "/api/env/restore" => self.env_mgr.restore_all().await,
+            "/api/env/github" => {
+                let enabled = body_json
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.env_mgr.set_github_accel(enabled).await
+            }
+            "/api/env/git" => {
+                let enabled = body_json
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.env_mgr.set_git_accel(enabled).await
+            }
+            _ => {
+                return json_response(StatusCode::NOT_FOUND, serde_json::json!({"error": "unknown api"}));
+            }
+        };
+
+        match result {
+            Ok(()) => json_response(StatusCode::OK, serde_json::json!({"ok": true})),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({"error": e.to_string()}),
+            ),
+        }
+    }
+
     /// 处理 HTTPS `CONNECT host:port` 代理请求：
     /// - 白名单 GitHub 域名：使用 `Name Constraints` 本地 CA 终止 TLS 并按安全规则分流加速
     /// - 非白名单域名：直接 TCP 隧道透传，绝不做 MITM
-    fn handle_connect(self: Arc<Self>, req: Request<hyper::body::Incoming>) -> Response<Full<Bytes>> {
+    fn handle_connect(self: Arc<Self>, req: Request<hyper::body::Incoming>) -> Response<GatewayBody> {
         let authority = match req.uri().authority().map(|a| a.to_string()) {
             Some(a) => a,
             None => {
                 return Response::builder()
                     .status(StatusCode::BAD_REQUEST)
-                    .body(Full::new(Bytes::from_static(b"missing authority in CONNECT")))
+                    .body(full_body(Bytes::from_static(b"missing authority in CONNECT")))
                     .unwrap();
             }
         };
@@ -227,7 +316,7 @@ impl GatewayServer {
 
         Response::builder()
             .status(StatusCode::OK)
-            .body(Full::new(Bytes::new()))
+            .body(full_body(Bytes::new()))
             .unwrap()
     }
 
@@ -258,7 +347,7 @@ impl GatewayServer {
         &self,
         host: &str,
         req: Request<hyper::body::Incoming>,
-    ) -> Response<Full<Bytes>> {
+    ) -> Response<GatewayBody> {
         let method = req.method().clone();
         let headers = req.headers().clone();
         let path_and_query = req
@@ -274,7 +363,7 @@ impl GatewayServer {
             Err(_) => {
                 return Response::builder()
                     .status(StatusCode::BAD_REQUEST)
-                    .body(Full::new(Bytes::from_static(b"failed to read body")))
+                    .body(full_body(Bytes::from_static(b"failed to read body")))
                     .unwrap();
             }
         };
@@ -291,11 +380,15 @@ impl GatewayServer {
         target_url: &str,
         headers: &hyper::HeaderMap,
         body_bytes: Bytes,
-    ) -> Response<Full<Bytes>> {
+    ) -> Response<GatewayBody> {
         match decide_github_route(method, host, path_and_query, headers) {
             RouteDecision::Direct(reason) => {
                 info!(%target_url, reason, "github request forced direct");
-                self.forward_raw(method, target_url, headers, body_bytes).await
+                let resp = self.forward_raw(method, target_url, headers, body_bytes).await;
+                self.traffic
+                    .push(method.as_str(), target_url, "DIRECT", false, resp.status().as_u16(), reason)
+                    .await;
+                resp
             }
             RouteDecision::Accelerate(cap) => {
                 let candidates = self.scheduler.select_candidates(cap, 3).await;
@@ -305,7 +398,19 @@ impl GatewayServer {
                         .try_forward(method, &mirror_url, headers, body_bytes.clone())
                         .await
                     {
-                        Ok(resp) => return resp,
+                        Ok(resp) => {
+                            self.traffic
+                                .push(
+                                    method.as_str(),
+                                    target_url,
+                                    &ranked.node.id,
+                                    true,
+                                    resp.status().as_u16(),
+                                    cap.as_str(),
+                                )
+                                .await;
+                            return resp;
+                        }
                         Err((status, reason)) => {
                             warn!(node = %ranked.node.id, cap = cap.as_str(), reason = %reason, "github mirror failed, failing over");
                             self.scheduler
@@ -315,7 +420,11 @@ impl GatewayServer {
                     }
                 }
                 warn!(%target_url, "all mirrors failed, falling back to direct");
-                self.forward_raw(method, target_url, headers, body_bytes).await
+                let resp = self.forward_raw(method, target_url, headers, body_bytes).await;
+                self.traffic
+                    .push(method.as_str(), target_url, "DIRECT", false, resp.status().as_u16(), "mirror-fallback")
+                    .await;
+                resp
             }
         }
     }
@@ -326,7 +435,7 @@ impl GatewayServer {
     async fn handle_github_gateway(
         &self,
         req: Request<hyper::body::Incoming>,
-    ) -> Response<Full<Bytes>> {
+    ) -> Response<GatewayBody> {
         let method = req.method().clone();
         let headers = req.headers().clone();
         let pq = req
@@ -339,7 +448,7 @@ impl GatewayServer {
             _ => {
                 return Response::builder()
                     .status(StatusCode::BAD_REQUEST)
-                    .body(Full::new(Bytes::from_static(
+                    .body(full_body(Bytes::from_static(
                         b"expected /gh/https://<github-host>/<path>",
                     )))
                     .unwrap();
@@ -351,7 +460,7 @@ impl GatewayServer {
             None => {
                 return Response::builder()
                     .status(StatusCode::BAD_REQUEST)
-                    .body(Full::new(Bytes::from_static(b"invalid target url")))
+                    .body(full_body(Bytes::from_static(b"invalid target url")))
                     .unwrap();
             }
         };
@@ -361,7 +470,7 @@ impl GatewayServer {
             Err(_) => {
                 return Response::builder()
                     .status(StatusCode::BAD_REQUEST)
-                    .body(Full::new(Bytes::from_static(b"failed to read request body")))
+                    .body(full_body(Bytes::from_static(b"failed to read request body")))
                     .unwrap();
             }
         };
@@ -370,13 +479,14 @@ impl GatewayServer {
             .await
     }
 
+    /// 首包前容灾、首包后真正流式透传（支持大文件下载与 Range 断点续传，恒定低内存）
     async fn try_forward(
         &self,
         method: &Method,
         url: &str,
         req_headers: &hyper::HeaderMap,
         body: Bytes,
-    ) -> Result<Response<Full<Bytes>>, (Option<u16>, String)> {
+    ) -> Result<Response<GatewayBody>, (Option<u16>, String)> {
         let req_method =
             reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
         let mut builder = self.http_client.request(req_method, url);
@@ -409,7 +519,13 @@ impl GatewayServer {
             let name = k.as_str();
             if matches!(
                 name,
-                "content-type" | "content-length" | "content-range" | "accept-ranges" | "etag"
+                "content-type"
+                    | "content-length"
+                    | "content-range"
+                    | "accept-ranges"
+                    | "content-disposition"
+                    | "etag"
+                    | "last-modified"
             ) {
                 if let (Ok(hn), Ok(hv)) = (
                     HeaderName::from_bytes(name.as_bytes()),
@@ -420,12 +536,7 @@ impl GatewayServer {
             }
         }
 
-        let resp_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| (Some(status.as_u16()), format!("body-err: {e}")))?;
-
-        Ok(out.body(Full::new(resp_bytes)).unwrap())
+        Ok(out.body(stream_from_reqwest(resp)).unwrap())
     }
 
     async fn forward_raw(
@@ -434,16 +545,24 @@ impl GatewayServer {
         url: &str,
         req_headers: &hyper::HeaderMap,
         body: Bytes,
-    ) -> Response<Full<Bytes>> {
+    ) -> Response<GatewayBody> {
         match self.try_forward(method, url, req_headers, body).await {
             Ok(resp) => resp,
             Err((_, reason)) => Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
                 .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                .body(Full::new(Bytes::from(format!("direct forward failed: {reason}"))))
+                .body(full_body(Bytes::from(format!("direct forward failed: {reason}"))))
                 .unwrap(),
         }
     }
+}
+
+fn json_response(status: StatusCode, val: serde_json::Value) -> Response<GatewayBody> {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .body(full_body(Bytes::from(val.to_string())))
+        .unwrap()
 }
 
 fn parse_host_and_path(url: &str) -> Option<(String, String)> {

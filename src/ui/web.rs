@@ -1,4 +1,4 @@
-/// 单文件内嵌 Web 管理面板（通过 `include_str!` 或常量内联，零前端构建依赖）
+/// 单文件内嵌 Web 控制台（3 个聚焦视图：概览 / 节点测速 / 日志与安全 + Toast 即时反馈）
 pub const INDEX_HTML: &str = r#"<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -6,86 +6,275 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>dev-accel 控制台</title>
   <style>
-    :root { --bg: #0f172a; --card: #1e293b; --text: #e2e8f0; --muted: #94a3b8; --ok: #22c55e; --bad: #ef4444; --accent: #38bdf8; }
-    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 24px; }
-    .wrap { max-width: 980px; margin: 0 auto; }
-    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
-    h1 { margin: 0; font-size: 22px; }
-    .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
-    button { background: var(--accent); color: #0f172a; border: none; border-radius: 6px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
-    button:disabled { opacity: .5; cursor: not-allowed; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 20px; }
-    .card { background: var(--card); border-radius: 10px; padding: 14px 16px; border: 1px solid #334155; }
-    .cap { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
-    .best { font-size: 16px; font-weight: 600; margin: 8px 0 4px; color: var(--ok); word-break: break-all; }
-    .meta { font-size: 12px; color: var(--muted); }
-    table { width: 100%; border-collapse: collapse; background: var(--card); border-radius: 10px; overflow: hidden; }
-    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #334155; font-size: 13px; }
-    th { color: var(--muted); font-weight: 600; }
-    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    :root {
+      --bg: #0b1120; --panel: #111827; --card: #1e293b; --border: #334155;
+      --text: #f1f5f9; --muted: #94a3b8; --ok: #22c55e; --warn: #f59e0b;
+      --bad: #ef4444; --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+    .topbar { background: var(--panel); border-bottom: 1px solid var(--border); padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .brand h1 { margin: 0; font-size: 18px; }
+    .nav { display: flex; gap: 8px; }
+    .nav button { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 7px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px; }
+    .nav button.active { background: var(--card); color: var(--text); border-color: var(--border); }
+    .wrap { max-width: 1020px; margin: 22px auto; padding: 0 20px 40px; }
+    .banner { border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 13px; }
+    .banner.guide { background: rgba(56,189,248,.12); border: 1px solid rgba(56,189,248,.4); }
+    .banner.warn { background: rgba(245,158,11,.12); border: 1px solid rgba(245,158,11,.4); color: #fde68a; }
+    .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-bottom: 20px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+    .card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .card-title { font-size: 15px; font-weight: 700; }
+    .card-desc { font-size: 12px; color: var(--muted); line-height: 1.5; margin-bottom: 12px; }
+    .card-meta { font-size: 12px; color: var(--accent); }
+    .btn { background: var(--accent); color: #0b1120; border: none; border-radius: 8px; padding: 8px 14px; font-weight: 700; font-size: 13px; cursor: pointer; }
+    .btn.secondary { background: #334155; color: var(--text); }
+    .btn.danger { background: rgba(239,68,68,.2); color: #fca5a5; border: 1px solid rgba(239,68,68,.4); }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .switch { position: relative; display: inline-block; width: 44px; height: 24px; }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider { position: absolute; cursor: pointer; inset: 0; background: #475569; transition: .2s; border-radius: 24px; }
+    .slider:before { position: absolute; content: ""; height: 18px; width: 18px; left: 3px; bottom: 3px; background: white; transition: .2s; border-radius: 50%; }
+    input:checked + .slider { background: var(--ok); }
+    input:checked + .slider:before { transform: translateX(20px); }
+    .section-title { font-size: 14px; font-weight: 700; margin: 18px 0 10px; display: flex; justify-content: space-between; align-items: center; }
+    table { width: 100%; border-collapse: collapse; background: var(--card); border-radius: 10px; overflow: hidden; border: 1px solid var(--border); }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
+    th { color: var(--muted); font-weight: 600; background: rgba(15,23,42,.5); }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
     .badge.ok { background: rgba(34,197,94,.18); color: var(--ok); }
+    .badge.direct { background: rgba(148,163,184,.18); color: #cbd5e1; }
     .badge.bad { background: rgba(239,68,68,.18); color: var(--bad); }
+    .subtabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+    .subtabs button { background: var(--card); color: var(--muted); border: 1px solid var(--border); padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 12px; font-weight: 600; }
+    .subtabs button.active { border-color: var(--accent); color: var(--accent); }
+    .hidden { display: none !important; }
+    .toast { position: fixed; right: 20px; bottom: 20px; background: #0f172a; border: 1px solid var(--accent); color: var(--text); padding: 10px 16px; border-radius: 10px; font-size: 13px; box-shadow: 0 10px 25px rgba(0,0,0,.4); opacity: 0; transition: opacity .2s; pointer-events: none; }
+    .toast.show { opacity: 1; }
+    code { background: #0f172a; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <header>
-      <div>
-        <h1>dev-accel 本地智能加速网关</h1>
-        <div class="sub">仅监听 127.0.0.1 · 聚焦 GitHub 下载 / Git Clone / Docker Registry v2</div>
-      </div>
-      <button id="btnProbe" onclick="triggerProbe()">重新测速</button>
-    </header>
-
-    <div class="grid" id="summary"></div>
-
-    <table>
-      <thead>
-        <tr>
-          <th>能力</th>
-          <th>节点</th>
-          <th>分组</th>
-          <th>状态</th>
-          <th>延迟</th>
-          <th>评分</th>
-          <th>备注</th>
-        </tr>
-      </thead>
-      <tbody id="rows"></tbody>
-    </table>
+  <div class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <h1>dev-accel 控制台</h1>
+    </div>
+    <div class="nav">
+      <button id="nav-overview" class="active" onclick="switchView('overview')">概览</button>
+      <button id="nav-nodes" onclick="switchView('nodes')">节点测速</button>
+      <button id="nav-logs" onclick="switchView('logs')">日志与安全</button>
+    </div>
   </div>
+
+  <div class="wrap">
+    <!-- 视图 1：概览 -->
+    <div id="view-overview">
+      <div id="banner-guide" class="banner guide hidden">
+        <div>
+          <strong>首次使用引导：</strong>安装受限白名单根证书（仅允许签发 5 个 GitHub 域名）并开启推荐加速，退出或异常崩溃时自动还原系统配置。
+        </div>
+        <button class="btn" onclick="enableRecommended(this)">一键开启推荐加速</button>
+      </div>
+
+      <div id="banner-proxy" class="banner warn hidden">
+        <div>检测到系统已开启全局代理（如 Clash/v2ray）。dev-accel 不会强行关闭你的全局代理，如遇冲突可随时在下方关闭对应开关。</div>
+      </div>
+
+      <div class="grid3">
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">GitHub 下载 & winget</span>
+            <label class="switch">
+              <input id="sw-github" type="checkbox" onchange="toggleGithub(this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="card-desc">联动 WinINET 白名单 PAC 与 winget <code>wininet</code> 下载器，支持大文件流式下载与断点续传。</div>
+          <div class="card-meta" id="meta-github">最优节点: 加载中...</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">Git 公开仓库 Clone</span>
+            <label class="switch">
+              <input id="sw-git" type="checkbox" onchange="toggleGit(this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="card-desc">精准接管 <code>http.https://github.com.proxy</code>；携带凭证的私有仓库与 <code>git push</code> 100% 强制直连。</div>
+          <div class="card-meta" id="meta-git">最优节点: 加载中...</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">Docker 镜像网关</span>
+            <span class="badge ok">免 MITM</span>
+          </div>
+          <div class="card-desc">本地 <code>/v2/</code> 网关已静默就绪，后台自动代持 Token 与故障切换，不擅自重启 Docker Desktop。</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <span class="card-meta" id="meta-docker">最优节点: 加载中...</span>
+            <button class="btn secondary" onclick="copyDockerConfig()">复制配置</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-title">
+        <span>最近请求动态（实时反馈）</span>
+        <button class="btn secondary" onclick="switchView('logs')">查看全部日志</button>
+      </div>
+      <table>
+        <thead>
+          <tr><th>时间</th><th>方法</th><th>目标路径</th><th>路由去向</th><th>状态</th></tr>
+        </thead>
+        <tbody id="recent-rows">
+          <tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无请求记录，执行 winget / git clone / docker pull 后将实时显示</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- 视图 2：节点测速 -->
+    <div id="view-nodes" class="hidden">
+      <div class="section-title">
+        <div class="subtabs" id="node-subtabs">
+          <button class="active" onclick="selectCap('github-release', this)">GitHub 下载</button>
+          <button onclick="selectCap('github-raw', this)">GitHub Raw</button>
+          <button onclick="selectCap('git-clone', this)">Git Clone</button>
+          <button onclick="selectCap('docker-registry', this)">Docker Registry</button>
+        </div>
+        <button id="btnProbe" class="btn" onclick="triggerProbe()">立即重测</button>
+      </div>
+      <table>
+        <thead>
+          <tr><th>节点</th><th>分组</th><th>状态</th><th>延迟</th><th>评分</th><th>备注</th></tr>
+        </thead>
+        <tbody id="node-rows"></tbody>
+      </table>
+    </div>
+
+    <!-- 视图 3：日志与安全 -->
+    <div id="view-logs" class="hidden">
+      <div class="card" style="margin-bottom:16px;">
+        <div class="card-head">
+          <span class="card-title">安全与证书管理</span>
+          <span id="ca-badge" class="badge direct">检测中...</span>
+        </div>
+        <div class="card-desc">本地 Root CA 仅用于签发白名单内 5 个 GitHub 域名（通过 X.509 Name Constraints 密码学锁死），且 Root 私钥不落盘。</div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <button class="btn" onclick="apiAction('/api/ca/install', '已安装受限根证书')">安装受限根证书</button>
+          <button class="btn secondary" onclick="apiAction('/api/env/restore', '已安全还原所有系统接管配置')">还原所有系统配置</button>
+          <button class="btn danger" onclick="apiAction('/api/ca/uninstall', '已卸载根证书并还原配置')">卸载根证书并清理</button>
+        </div>
+      </div>
+
+      <div class="section-title"><span>完整转发日志（最近 60 条）</span></div>
+      <table>
+        <thead>
+          <tr><th>时间</th><th>方法</th><th>目标路径</th><th>路由去向</th><th>状态</th><th>说明</th></tr>
+        </thead>
+        <tbody id="all-log-rows"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
 
   <script>
     const TOKEN = new URLSearchParams(location.search).get('token') || '';
-    async function loadStatus() {
-      const res = await fetch('/api/status');
-      const data = await res.json();
-      const summaryEl = document.getElementById('summary');
-      const rowsEl = document.getElementById('rows');
-      summaryEl.innerHTML = '';
-      rowsEl.innerHTML = '';
+    let stateData = null;
+    let activeCap = 'github-release';
 
-      for (const cap of data.capabilities) {
-        const best = cap.nodes.find(n => n.ok);
-        summaryEl.innerHTML += `
-          <div class="card">
-            <div class="cap">${cap.capability}</div>
-            <div class="best">${best ? best.id : '直连兜底'}</div>
-            <div class="meta">${best ? `${best.latency_ms}ms · group=${best.group}` : '暂无可用加速节点'}</div>
-          </div>`;
-        for (const n of cap.nodes) {
-          rowsEl.innerHTML += `
-            <tr>
-              <td>${cap.capability}</td>
-              <td>${n.id}</td>
-              <td>${n.group}</td>
-              <td><span class="badge ${n.ok ? 'ok' : 'bad'}">${n.ok ? 'OK' : 'DOWN'}</span></td>
-              <td>${n.ok ? n.latency_ms + ' ms' : '-'}</td>
-              <td>${n.score.toFixed(1)}</td>
-              <td>${n.reason || '-'}</td>
-            </tr>`;
-        }
+    function toast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      setTimeout(() => el.classList.remove('show'), 2600);
+    }
+
+    function switchView(name) {
+      ['overview', 'nodes', 'logs'].forEach(v => {
+        document.getElementById('view-' + v).classList.toggle('hidden', v !== name);
+        document.getElementById('nav-' + v).classList.toggle('active', v === name);
+      });
+    }
+
+    function selectCap(cap, btn) {
+      activeCap = cap;
+      document.querySelectorAll('#node-subtabs button').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      renderNodes();
+    }
+
+    function fmtTime(ts) {
+      if (!ts) return '-';
+      const d = new Date(ts * 1000);
+      return d.toTimeString().slice(0, 8);
+    }
+
+    async function apiPost(path, body) {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Dev-Accel-Token': TOKEN },
+        body: body ? JSON.stringify(body) : '{}'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      return data;
+    }
+
+    async function apiAction(path, okMsg) {
+      try {
+        await apiPost(path);
+        toast(okMsg);
+        await loadStatus();
+      } catch (e) {
+        toast('操作失败: ' + e.message);
       }
+    }
+
+    async function enableRecommended(btn) {
+      btn.disabled = true;
+      try {
+        await apiPost('/api/env/recommended');
+        toast('已开启推荐加速（GitHub/winget + Git Clone）');
+        await loadStatus();
+      } catch (e) {
+        toast('开启失败: ' + e.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function toggleGithub(enabled) {
+      try {
+        await apiPost('/api/env/github', { enabled });
+        toast(enabled ? '已开启 GitHub & winget 加速' : '已关闭 GitHub & winget 加速');
+        await loadStatus();
+      } catch (e) {
+        toast('切换失败: ' + e.message);
+        await loadStatus();
+      }
+    }
+
+    async function toggleGit(enabled) {
+      try {
+        await apiPost('/api/env/git', { enabled });
+        toast(enabled ? '已开启 Git Clone 加速' : '已关闭 Git Clone 加速');
+        await loadStatus();
+      } catch (e) {
+        toast('切换失败: ' + e.message);
+        await loadStatus();
+      }
+    }
+
+    function copyDockerConfig() {
+      const mirror = stateData?.env?.docker_mirror_url || 'http://127.0.0.1:18080';
+      const txt = JSON.stringify({ "registry-mirrors": [mirror] }, null, 2);
+      navigator.clipboard?.writeText(txt);
+      toast('已复制 daemon.json registry-mirrors 配置');
     }
 
     async function triggerProbe() {
@@ -93,16 +282,91 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       btn.disabled = true;
       btn.textContent = '测速中...';
       try {
-        await fetch('/api/probe', { method: 'POST', headers: { 'X-Dev-Accel-Token': TOKEN } });
+        await apiPost('/api/probe');
+        toast('本机全生态重测完成');
         await loadStatus();
+      } catch (e) {
+        toast('重测失败: ' + e.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = '重新测速';
+        btn.textContent = '立即重测';
+      }
+    }
+
+    function bestText(capName) {
+      const cap = stateData?.capabilities?.find(c => c.capability === capName);
+      const best = cap?.nodes?.find(n => n.ok);
+      return best ? `最优: ${best.id} (${best.latency_ms}ms)` : '暂无可用镜像（直连兜底）';
+    }
+
+    function renderNodes() {
+      if (!stateData) return;
+      const cap = stateData.capabilities.find(c => c.capability === activeCap);
+      const tbody = document.getElementById('node-rows');
+      tbody.innerHTML = '';
+      if (!cap) return;
+      for (const n of cap.nodes) {
+        tbody.innerHTML += `
+          <tr>
+            <td>${n.id}</td>
+            <td>${n.group}</td>
+            <td><span class="badge ${n.ok ? 'ok' : 'bad'}">${n.ok ? 'OK' : 'DOWN'}</span></td>
+            <td>${n.ok ? n.latency_ms + ' ms' : '-'}</td>
+            <td>${n.score.toFixed(1)}</td>
+            <td>${n.reason || '-'}</td>
+          </tr>`;
+      }
+    }
+
+    async function loadStatus() {
+      const res = await fetch('/api/status');
+      stateData = await res.json();
+      const env = stateData.env || {};
+
+      document.getElementById('banner-guide').classList.toggle('hidden', !!env.ca_installed && (env.github_accel_enabled || env.git_accel_enabled));
+      document.getElementById('banner-proxy').classList.toggle('hidden', !env.global_proxy_enabled);
+      document.getElementById('sw-github').checked = !!env.github_accel_enabled;
+      document.getElementById('sw-git').checked = !!env.git_accel_enabled;
+
+      const caBadge = document.getElementById('ca-badge');
+      caBadge.textContent = env.ca_installed ? '根证书已信任' : '未安装根证书';
+      caBadge.className = 'badge ' + (env.ca_installed ? 'ok' : 'bad');
+
+      document.getElementById('meta-github').textContent = bestText('github-release');
+      document.getElementById('meta-git').textContent = bestText('git-clone');
+      document.getElementById('meta-docker').textContent = bestText('docker-registry');
+
+      renderNodes();
+
+      const logs = stateData.traffic || [];
+      const recentEl = document.getElementById('recent-rows');
+      const allEl = document.getElementById('all-log-rows');
+      if (logs.length === 0) {
+        recentEl.innerHTML = '<tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无请求记录，执行 winget / git clone / docker pull 后将实时显示</td></tr>';
+        allEl.innerHTML = '<tr><td colspan="6" style="color:var(--muted);text-align:center;">暂无转发日志</td></tr>';
+      } else {
+        recentEl.innerHTML = logs.slice(0, 6).map(r => `
+          <tr>
+            <td>${fmtTime(r.ts_secs)}</td>
+            <td>${r.method}</td>
+            <td style="max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.target}</td>
+            <td><span class="badge ${r.accelerated ? 'ok' : 'direct'}">${r.via}</span></td>
+            <td>${r.status}</td>
+          </tr>`).join('');
+        allEl.innerHTML = logs.map(r => `
+          <tr>
+            <td>${fmtTime(r.ts_secs)}</td>
+            <td>${r.method}</td>
+            <td style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.target}</td>
+            <td><span class="badge ${r.accelerated ? 'ok' : 'direct'}">${r.via}</span></td>
+            <td>${r.status}</td>
+            <td>${r.note}</td>
+          </tr>`).join('');
       }
     }
 
     loadStatus();
-    setInterval(loadStatus, 10000);
+    setInterval(loadStatus, 5000);
   </script>
 </body>
 </html>

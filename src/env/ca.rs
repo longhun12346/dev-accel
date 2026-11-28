@@ -66,6 +66,25 @@ impl LocalCaBundle {
         Ok(())
     }
 
+    /// 从目录加载已持久化的 CA；若不存在则自动生成并保存
+    pub fn load_or_generate(dir: &Path) -> Result<Self> {
+        let root_path = dir.join("root-ca.crt");
+        let inter_cert_path = dir.join("intermediate-ca.crt");
+        let inter_key_path = dir.join("intermediate-ca.key");
+
+        if root_path.exists() && inter_cert_path.exists() && inter_key_path.exists() {
+            return Ok(Self {
+                root_cert_pem: std::fs::read_to_string(root_path)?,
+                intermediate_cert_pem: std::fs::read_to_string(inter_cert_path)?,
+                intermediate_key_pem: std::fs::read_to_string(inter_key_path)?,
+            });
+        }
+
+        let bundle = Self::generate()?;
+        bundle.save_to_dir(dir)?;
+        Ok(bundle)
+    }
+
     /// 为白名单内的指定域名签发终端证书（拒绝白名单外的任意域名）
     pub fn issue_leaf_for_host(&self, host: &str) -> Result<(String, String)> {
         let host_lower = host.to_ascii_lowercase();

@@ -1,6 +1,9 @@
 pub mod ca;
 pub mod doctor;
 pub mod git;
+pub mod manager;
+pub mod runtime;
 pub mod state;
 pub mod watchdog;
+pub mod winget;
 pub mod wininet;

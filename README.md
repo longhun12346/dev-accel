@@ -67,4 +67,5 @@ cargo run -- restore
 ## 文档
 
 - 详细架构与分阶段规划见 [docs/design.md](docs/design.md)
+- 产品演进与 Milestone A~C 落地规划见 [docs/roadmap.md](docs/roadmap.md)
 - 公共加速源与本地接入实测调研见 [docs/research.md](docs/research.md)
