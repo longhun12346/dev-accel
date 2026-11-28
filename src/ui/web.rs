@@ -56,6 +56,8 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     .toast { position: fixed; right: 20px; bottom: 20px; background: #0f172a; border: 1px solid var(--accent); color: var(--text); padding: 10px 16px; border-radius: 10px; font-size: 13px; box-shadow: 0 10px 25px rgba(0,0,0,.4); opacity: 0; transition: opacity .2s; pointer-events: none; }
     .toast.show { opacity: 1; }
     code { background: #0f172a; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
+    .footer-ack { margin-top: 28px; padding: 14px 18px; border-radius: 10px; background: rgba(30,41,59,.55); border: 1px solid var(--border); font-size: 12px; color: var(--muted); line-height: 1.7; }
+    .footer-ack strong { color: var(--text); }
   </style>
 </head>
 <body>
@@ -225,6 +227,11 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         <tbody id="all-log-rows"></tbody>
       </table>
     </div>
+
+    <footer class="footer-ack">
+      <div><strong>致谢与说明：</strong><code>dev-accel</code> 本身不提供中转服务器，所有加速能力均基于社区公益加速站与国内高校/云厂商公开镜像源的本机测速调度与容灾优选。</div>
+      <div>衷心感谢 <strong>gh-proxy / ghfast / dpik / geekertao / chjina</strong> 等 GitHub 公益加速站，<strong>DaoCloud / 1ms / 1Panel / 轩辕 / dockerproxy</strong> 等 Docker 公共镜像服务，以及 <strong>清华 TUNA / 中科大 USTC / 阿里云 / 腾讯云 / 华为云 / npmmirror / hf-mirror / goproxy.cn / rsproxy</strong> 等开源镜像站维护者的无私付出。请合理使用公共资源，切勿用于恶意刷流。</div>
+    </footer>
   </div>
 
   <div id="toast" class="toast"></div>
