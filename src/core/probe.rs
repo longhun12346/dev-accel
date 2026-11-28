@@ -3,7 +3,8 @@ use reqwest::Client;
 use std::time::{Duration, Instant};
 
 const PROBE_RELEASE_URL: &str =
-    "https://github.com/cli/cli/releases/download/v2.40.0/gh_2.40.0_checksums.txt";
+    "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-windows-amd64.exe";
+const PROBE_RELEASE_RANGE: &str = "bytes=0-262143"; // 256KB，兼顾真实带宽测速与低流量消耗
 const PROBE_RAW_URL: &str = "https://raw.githubusercontent.com/octocat/Hello-World/master/README";
 const PROBE_GIT_REFS_URL: &str =
     "https://github.com/octocat/Hello-World.git/info/refs?service=git-upload-pack";
@@ -59,11 +60,17 @@ impl Prober {
         }
     }
 
-    /// 探活 GitHub Release：不仅校验 200，还校验内容关键字防止假阳性静态页
+    /// 探活 GitHub Release：通过 256KB Range 请求同时校验 PE 文件头 (`MZ`) 与真实下载吞吐速率
     async fn probe_github_release(&self, node: &MirrorNode) -> ProbeOutcome {
         let url = node.build_github_url(PROBE_RELEASE_URL);
         let t0 = Instant::now();
-        match self.client.get(&url).send().await {
+        match self
+            .client
+            .get(&url)
+            .header(reqwest::header::RANGE, PROBE_RELEASE_RANGE)
+            .send()
+            .await
+        {
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if code == 429 {
@@ -75,8 +82,8 @@ impl Prober {
                 match resp.bytes().await {
                     Ok(bytes) => {
                         let elapsed = t0.elapsed();
-                        let text = String::from_utf8_lossy(&bytes);
-                        if bytes.len() >= 1000 && text.contains("gh_2.40.0_windows_amd64") {
+                        // Windows PE 可执行文件以 "MZ" 开头，且至少返回 64KB，彻底杜绝假阳性静态页
+                        if bytes.len() >= 65_536 && bytes.starts_with(b"MZ") {
                             let bps = calc_bps(bytes.len(), elapsed);
                             ProbeOutcome {
                                 node_id: node.id.clone(),

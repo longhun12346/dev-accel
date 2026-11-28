@@ -157,7 +157,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       </div>
       <table>
         <thead>
-          <tr><th>节点</th><th>分组</th><th>状态</th><th>延迟</th><th>评分</th><th>备注</th></tr>
+          <tr><th>节点</th><th>分组</th><th>状态</th><th>延迟</th><th>下载速度</th><th>评分</th><th>备注</th></tr>
         </thead>
         <tbody id="node-rows"></tbody>
       </table>
@@ -444,10 +444,19 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       }
     }
 
+    function fmtSpeed(bps) {
+      if (!bps) return '-';
+      if (bps >= 1024 * 1024) return (bps / (1024 * 1024)).toFixed(2) + ' MB/s';
+      return (bps / 1024).toFixed(0) + ' KB/s';
+    }
+
     function bestText(capName) {
       const cap = stateData?.capabilities?.find(c => c.capability === capName);
       const best = cap?.nodes?.find(n => n.ok);
-      if (best) return `最优: ${best.id} (${best.latency_ms}ms)`;
+      if (best) {
+        const spd = best.throughput_bps ? ` · ${fmtSpeed(best.throughput_bps)}` : '';
+        return `最优: ${best.id} (${best.latency_ms}ms${spd})`;
+      }
       const allUnprobed = cap?.nodes?.length > 0 && cap.nodes.every(n => n.reason === 'unprobed');
       return allUnprobed ? '正在测速中...' : '暂无可用镜像（直连兜底）';
     }
@@ -465,6 +474,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
             <td>${n.group}</td>
             <td><span class="badge ${n.ok ? 'ok' : 'bad'}">${n.ok ? 'OK' : 'DOWN'}</span></td>
             <td>${n.ok ? n.latency_ms + ' ms' : '-'}</td>
+            <td>${n.ok ? fmtSpeed(n.throughput_bps) : '-'}</td>
             <td>${n.score.toFixed(1)}</td>
             <td>${n.reason || '-'}</td>
           </tr>`;
