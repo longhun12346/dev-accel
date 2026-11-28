@@ -4,6 +4,7 @@ pub mod git;
 pub mod manager;
 pub mod runtime;
 pub mod state;
+pub mod user_env;
 pub mod watchdog;
 pub mod winget;
 pub mod wininet;

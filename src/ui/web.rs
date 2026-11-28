@@ -160,10 +160,10 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       </table>
     </div>
 
-    <!-- 视图 3：包管理器镜像推荐（免 MITM，不自动改写用户配置） -->
+    <!-- 视图 3：包管理器镜像加速（支持一键开关 + 安全回滚） -->
     <div id="view-ecos" class="hidden">
       <div class="section-title">
-        <span>包管理器与工具生态镜像（本机实测推荐 · 一键复制命令）</span>
+        <span>包管理器与工具生态加速（一键开关 · 退出自动还原）</span>
         <button class="btn" onclick="triggerProbe()">重新测速</button>
       </div>
       <div class="grid3" id="eco-cards"></div>
@@ -263,11 +263,24 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       toast('已复制: ' + label);
     }
 
+    async function toggleEco(id, title, enabled) {
+      try {
+        await apiPost('/api/env/eco', { id, enabled });
+        toast((enabled ? '已开启 ' : '已还原 ') + title + ' 镜像加速');
+        await loadStatus();
+      } catch (e) {
+        toast('切换失败: ' + e.message);
+        await loadStatus();
+      }
+    }
+
     function renderEcos() {
       const el = document.getElementById('eco-cards');
       const list = stateData?.ecosystems || [];
+      const enabledMap = stateData?.env?.eco_enabled || {};
       el.innerHTML = list.map((eco, idx) => {
         const best = eco.best;
+        const isOn = !!enabledMap[eco.id];
         const rows = eco.mirrors.map(m =>
           `<div style="display:flex;justify-content:space-between;font-size:12px;margin:4px 0;color:${m.ok ? '#cbd5e1' : '#64748b'};">
             <span>${m.name}</span>
@@ -277,8 +290,14 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         return `
           <div class="card">
             <div class="card-head">
-              <span class="card-title">${eco.title}</span>
-              <span class="badge ${best ? 'ok' : 'direct'}">${best ? best.name + ' ' + best.latency_ms + 'ms' : '测速中'}</span>
+              <div>
+                <span class="card-title">${eco.title}</span>
+                <span class="badge ${best ? 'ok' : 'direct'}" style="margin-left:6px;">${best ? best.name + ' ' + best.latency_ms + 'ms' : '测速中'}</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" ${isOn ? 'checked' : ''} ${best || isOn ? '' : 'disabled'} onchange="toggleEco('${eco.id}', '${eco.title}', this.checked)" />
+                <span class="slider"></span>
+              </label>
             </div>
             <div class="card-desc">${eco.note}</div>
             <div style="margin-bottom:12px;">${rows}</div>

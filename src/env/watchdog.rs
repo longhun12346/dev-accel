@@ -1,6 +1,9 @@
 use crate::env::git::restore_git_github_proxy;
 use crate::env::runtime::{default_app_data_dir, default_runtime_path, silent_command};
 use crate::env::state::EnvStateSnapshot;
+use crate::env::user_env::{
+    restore_goproxy, restore_npm_registry, restore_pip_index, restore_user_env,
+};
 use crate::env::winget::{default_winget_settings_path, restore_winget_downloader};
 use crate::env::wininet::restore_pac_url;
 use anyhow::Result;
@@ -61,6 +64,10 @@ pub fn restore_snapshot(snapshot: &EnvStateSnapshot) {
             "git:http.https://github.com.proxy" => restore_git_github_proxy(entry),
             "wininet:AutoConfigURL" => restore_pac_url(entry),
             "winget:network.downloader" => restore_winget_downloader(&wg_path, entry),
+            "npm:registry" => restore_npm_registry(entry),
+            "pip:global.index-url" => restore_pip_index(entry),
+            "go:GOPROXY" => restore_goproxy(entry),
+            k if k.starts_with("env:") => restore_user_env(entry),
             _ => continue,
         };
         match res {

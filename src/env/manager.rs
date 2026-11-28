@@ -2,6 +2,10 @@ use crate::env::ca::LocalCaBundle;
 use crate::env::git::{apply_git_github_proxy, get_global_git_config, restore_git_github_proxy};
 use crate::env::runtime::default_app_data_dir;
 use crate::env::state::{EnvStateSnapshot, TakeoverEntry};
+use crate::env::user_env::{
+    apply_goproxy, apply_npm_registry, apply_pip_index, apply_user_env, restore_goproxy,
+    restore_npm_registry, restore_pip_index, restore_user_env,
+};
 use crate::env::watchdog::default_state_path;
 use crate::env::winget::{
     apply_winget_wininet, default_winget_settings_path, get_winget_downloader,
@@ -14,6 +18,7 @@ use crate::env::wininet::{
 use crate::logging::default_log_path;
 use anyhow::Result;
 use serde::Serialize;
+use std::collections::HashMap;
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize)]
@@ -27,6 +32,8 @@ pub struct EnvStatusView {
     pub pac_url: String,
     pub git_proxy: String,
     pub log_path: String,
+    /// 各包管理器/工具生态开关状态（npm / pypi / cargo / go / hf / rustup）
+    pub eco_enabled: HashMap<String, bool>,
 }
 
 /// 统一管理外部系统/工具配置接管与安全回滚
@@ -71,6 +78,36 @@ impl EnvManager {
             .flatten()
             .unwrap_or_else(|| "未设置".into());
 
+        let mut eco_enabled = HashMap::new();
+        eco_enabled.insert(
+            "npm".to_string(),
+            snap.entries.iter().any(|e| e.key == "npm:registry"),
+        );
+        eco_enabled.insert(
+            "pypi".to_string(),
+            snap.entries.iter().any(|e| e.key == "pip:global.index-url"),
+        );
+        eco_enabled.insert(
+            "cargo".to_string(),
+            snap.entries
+                .iter()
+                .any(|e| e.key == "env:CARGO_SOURCE_CRATES_IO_REPLACE_WITH"),
+        );
+        eco_enabled.insert(
+            "go".to_string(),
+            snap.entries.iter().any(|e| e.key == "go:GOPROXY"),
+        );
+        eco_enabled.insert(
+            "hf".to_string(),
+            snap.entries.iter().any(|e| e.key == "env:HF_ENDPOINT"),
+        );
+        eco_enabled.insert(
+            "rustup".to_string(),
+            snap.entries
+                .iter()
+                .any(|e| e.key == "env:RUSTUP_DIST_SERVER"),
+        );
+
         EnvStatusView {
             ca_installed: is_user_root_ca_installed(),
             global_proxy_enabled: is_global_proxy_enabled(),
@@ -81,6 +118,7 @@ impl EnvManager {
             pac_url,
             git_proxy,
             log_path: default_log_path().display().to_string(),
+            eco_enabled,
         }
     }
 
@@ -177,10 +215,93 @@ impl EnvManager {
         Ok(())
     }
 
+    /// 开关指定包管理器/工具生态的镜像加速（全部纳入 state.json 安全回滚）
+    pub async fn set_ecosystem_accel(
+        &self,
+        eco_id: &str,
+        enabled: bool,
+        mirror_url: Option<&str>,
+    ) -> Result<()> {
+        let mut snap = self.snapshot.lock().await;
+
+        let keys_for_eco: &[&str] = match eco_id {
+            "npm" => &["npm:registry"],
+            "pypi" => &["pip:global.index-url"],
+            "cargo" => &[
+                "env:CARGO_SOURCE_CRATES_IO_REPLACE_WITH",
+                "env:CARGO_SOURCE_DEV_ACCEL_REGISTRY",
+            ],
+            "go" => &["go:GOPROXY"],
+            "hf" => &["env:HF_ENDPOINT"],
+            "rustup" => &["env:RUSTUP_DIST_SERVER", "env:RUSTUP_UPDATE_ROOT"],
+            _ => anyhow::bail!("不支持的生态标识: {eco_id}"),
+        };
+
+        if enabled {
+            let url = mirror_url
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("暂无可用镜像地址，请等待测速完成"))?;
+
+            // 若已有旧接管项，先移除避免重复
+            if snap.entries.iter().any(|e| keys_for_eco.contains(&e.key.as_str())) {
+                return Ok(());
+            }
+
+            match eco_id {
+                "npm" => snap.entries.push(apply_npm_registry(url)?),
+                "pypi" => snap.entries.push(apply_pip_index(url)?),
+                "cargo" => {
+                    snap.entries
+                        .push(apply_user_env("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", "dev_accel")?);
+                    snap.entries
+                        .push(apply_user_env("CARGO_SOURCE_DEV_ACCEL_REGISTRY", url)?);
+                }
+                "go" => snap.entries.push(apply_goproxy(url)?),
+                "hf" => snap.entries.push(apply_user_env("HF_ENDPOINT", url)?),
+                "rustup" => {
+                    let base = url.trim_end_matches('/');
+                    snap.entries.push(apply_user_env("RUSTUP_DIST_SERVER", base)?);
+                    snap.entries
+                        .push(apply_user_env("RUSTUP_UPDATE_ROOT", &format!("{base}/rustup"))?);
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            let mut remaining = Vec::new();
+            for entry in snap.entries.drain(..) {
+                if keys_for_eco.contains(&entry.key.as_str()) {
+                    match entry.key.as_str() {
+                        "npm:registry" => {
+                            let _ = restore_npm_registry(&entry);
+                        }
+                        "pip:global.index-url" => {
+                            let _ = restore_pip_index(&entry);
+                        }
+                        "go:GOPROXY" => {
+                            let _ = restore_goproxy(&entry);
+                        }
+                        k if k.starts_with("env:") => {
+                            let _ = restore_user_env(&entry);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            snap.entries = remaining;
+        }
+
+        self.persist_locked(&snap)
+    }
+
     /// 安全还原所有由本程序接管的外部配置并清理 `state.json`
     pub async fn restore_all(&self) -> Result<()> {
         self.set_github_accel(false).await?;
         self.set_git_accel(false).await?;
+        for eco in ["npm", "pypi", "cargo", "go", "hf", "rustup"] {
+            let _ = self.set_ecosystem_accel(eco, false, None).await;
+        }
         let state_path = default_state_path();
         if state_path.exists() {
             let _ = std::fs::remove_file(state_path);
