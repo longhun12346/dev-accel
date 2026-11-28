@@ -270,17 +270,27 @@ impl GatewayServer {
             "/api/env/recommended" => self.env_mgr.enable_recommended().await,
             "/api/env/restore" => self.env_mgr.restore_all().await,
             "/api/env/github" => {
-                let enabled = body_json
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let enabled = match body_json.get("enabled").and_then(|v| v.as_bool()) {
+                    Some(b) => b,
+                    None => {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({"error": "missing boolean field 'enabled'"}),
+                        );
+                    }
+                };
                 self.env_mgr.set_github_accel(enabled).await
             }
             "/api/env/git" => {
-                let enabled = body_json
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let enabled = match body_json.get("enabled").and_then(|v| v.as_bool()) {
+                    Some(b) => b,
+                    None => {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({"error": "missing boolean field 'enabled'"}),
+                        );
+                    }
+                };
                 self.env_mgr.set_git_accel(enabled).await
             }
             _ => {

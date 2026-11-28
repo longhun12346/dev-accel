@@ -85,18 +85,16 @@ impl Scheduler {
             .is_some_and(|ms| ms <= DIRECT_PREFERRED_THRESHOLD_MS)
     }
 
-    /// 并发探测全部能力、直连基准与包管理器镜像
+    /// 并发探测全部能力、直连基准与包管理器镜像（并行执行，大幅缩短首轮测速等待）
     pub async fn probe_all(&self, concurrency: usize) {
-        let _ = self.probe_direct_github().await;
-        for cap in [
-            Capability::GithubRelease,
-            Capability::GithubRaw,
-            Capability::GitClone,
-            Capability::DockerRegistry,
-        ] {
-            let _ = self.probe_capability(cap, concurrency).await;
-        }
-        let _ = self.probe_ecosystems().await;
+        let (_, _, _, _, _, _) = tokio::join!(
+            self.probe_direct_github(),
+            self.probe_capability(Capability::GithubRelease, concurrency),
+            self.probe_capability(Capability::GithubRaw, concurrency),
+            self.probe_capability(Capability::GitClone, concurrency),
+            self.probe_capability(Capability::DockerRegistry, concurrency),
+            self.probe_ecosystems(),
+        );
     }
 
     /// 并发探测指定能力下的所有候选节点
