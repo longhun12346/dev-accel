@@ -85,7 +85,9 @@ impl EnvManager {
         );
         eco_enabled.insert(
             "pypi".to_string(),
-            snap.entries.iter().any(|e| e.key == "pip:global.index-url"),
+            snap.entries
+                .iter()
+                .any(|e| e.key == "pip:global.index-url" || e.key == "env:UV_DEFAULT_INDEX"),
         );
         eco_enabled.insert(
             "cargo".to_string(),
@@ -226,7 +228,7 @@ impl EnvManager {
 
         let keys_for_eco: &[&str] = match eco_id {
             "npm" => &["npm:registry"],
-            "pypi" => &["pip:global.index-url"],
+            "pypi" => &["pip:global.index-url", "env:UV_DEFAULT_INDEX"],
             "cargo" => &[
                 "env:CARGO_SOURCE_CRATES_IO_REPLACE_WITH",
                 "env:CARGO_SOURCE_DEV_ACCEL_REGISTRY",
@@ -249,7 +251,13 @@ impl EnvManager {
 
             match eco_id {
                 "npm" => snap.entries.push(apply_npm_registry(url)?),
-                "pypi" => snap.entries.push(apply_pip_index(url)?),
+                "pypi" => {
+                    // 同时覆盖 pip（立即生效）与 uv（UV_DEFAULT_INDEX 环境变量，新开终端生效）
+                    if let Ok(pip_entry) = apply_pip_index(url) {
+                        snap.entries.push(pip_entry);
+                    }
+                    snap.entries.push(apply_user_env("UV_DEFAULT_INDEX", url)?);
+                }
                 "cargo" => {
                     snap.entries
                         .push(apply_user_env("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", "dev_accel")?);

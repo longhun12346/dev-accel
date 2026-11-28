@@ -43,7 +43,7 @@ pub const ECOSYSTEMS: &[EcosystemDef] = &[
     EcosystemDef {
         id: "npm",
         title: "npm / pnpm",
-        note: "不自动改写 .npmrc，复制命令执行即可切换",
+        note: "调用 npm config set 写入 .npmrc（所有终端立即全局生效）",
         apply_label: "复制换源命令",
         mirrors: &[
             EcosystemMirrorDef {
@@ -69,7 +69,7 @@ pub const ECOSYSTEMS: &[EcosystemDef] = &[
     EcosystemDef {
         id: "pypi",
         title: "PyPI (pip / uv)",
-        note: "支持 pip 全局配置或设置 UV_INDEX_URL",
+        note: "pip 立即生效；uv 通过 UV_DEFAULT_INDEX 环境变量（新开终端生效）",
         apply_label: "复制换源命令",
         mirrors: &[
             EcosystemMirrorDef {
@@ -133,7 +133,7 @@ pub const ECOSYSTEMS: &[EcosystemDef] = &[
     EcosystemDef {
         id: "go",
         title: "Go Proxy",
-        note: "直接通过 go env -w 配置 GOPROXY",
+        note: "调用 go env -w 配置 GOPROXY（所有终端立即全局生效）",
         apply_label: "复制换源命令",
         mirrors: &[
             EcosystemMirrorDef {
@@ -153,7 +153,7 @@ pub const ECOSYSTEMS: &[EcosystemDef] = &[
     EcosystemDef {
         id: "hf",
         title: "Hugging Face",
-        note: "设置用户环境变量 HF_ENDPOINT 即可加速模型/数据集拉取",
+        note: "设置用户环境变量 HF_ENDPOINT（全局生效，需新开终端）",
         apply_label: "复制环境变量命令",
         mirrors: &[EcosystemMirrorDef {
             name: "hf-mirror",
@@ -165,7 +165,7 @@ pub const ECOSYSTEMS: &[EcosystemDef] = &[
     EcosystemDef {
         id: "rustup",
         title: "Rustup 工具链",
-        note: "设置 RUSTUP_DIST_SERVER 与 RUSTUP_UPDATE_ROOT",
+        note: "设置 RUSTUP_DIST_SERVER / UPDATE_ROOT（全局生效，需新开终端）",
         apply_label: "复制环境变量命令",
         mirrors: &[
             EcosystemMirrorDef {

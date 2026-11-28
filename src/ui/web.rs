@@ -266,7 +266,9 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     async function toggleEco(id, title, enabled) {
       try {
         await apiPost('/api/env/eco', { id, enabled });
-        toast((enabled ? '已开启 ' : '已还原 ') + title + ' 镜像加速');
+        const needNewTerm = ['hf', 'rustup', 'pypi', 'cargo'].includes(id);
+        const suffix = (enabled && needNewTerm) ? '（环境变量需新开终端生效）' : '';
+        toast((enabled ? '已开启 ' : '已还原 ') + title + ' 镜像加速' + suffix);
         await loadStatus();
       } catch (e) {
         toast('切换失败: ' + e.message);
