@@ -17,6 +17,7 @@ pub struct EcosystemDef {
     pub title: &'static str,
     pub note: &'static str,
     pub apply_label: &'static str,
+    pub supports_toggle: bool,
     pub mirrors: &'static [EcosystemMirrorDef],
 }
 
@@ -35,6 +36,7 @@ pub struct EcosystemStatus {
     pub title: String,
     pub note: String,
     pub apply_label: String,
+    pub supports_toggle: bool,
     pub best: Option<EcosystemMirrorResult>,
     pub mirrors: Vec<EcosystemMirrorResult>,
 }
@@ -45,6 +47,7 @@ pub const ECOSYSTEMS: &[EcosystemDef] = &[
         title: "npm / pnpm",
         note: "调用 npm config set 写入 .npmrc（所有终端立即全局生效）",
         apply_label: "复制换源命令",
+        supports_toggle: true,
         mirrors: &[
             EcosystemMirrorDef {
                 name: "腾讯云",
@@ -71,6 +74,7 @@ pub const ECOSYSTEMS: &[EcosystemDef] = &[
         title: "PyPI (pip / uv)",
         note: "pip 立即生效；uv 通过 UV_DEFAULT_INDEX 环境变量（新开终端生效）",
         apply_label: "复制换源命令",
+        supports_toggle: true,
         mirrors: &[
             EcosystemMirrorDef {
                 name: "阿里云",
@@ -101,8 +105,9 @@ pub const ECOSYSTEMS: &[EcosystemDef] = &[
     EcosystemDef {
         id: "cargo",
         title: "Cargo (crates.io)",
-        note: "推荐使用 sparse 索引，粘贴到 ~/.cargo/config.toml",
+        note: "为避免破坏 ~/.cargo/config.toml 原有配置，仅提供测速与一键复制片段",
         apply_label: "复制 config.toml 片段",
+        supports_toggle: false,
         mirrors: &[
             EcosystemMirrorDef {
                 name: "阿里云",
@@ -135,6 +140,7 @@ pub const ECOSYSTEMS: &[EcosystemDef] = &[
         title: "Go Proxy",
         note: "调用 go env -w 配置 GOPROXY（所有终端立即全局生效）",
         apply_label: "复制换源命令",
+        supports_toggle: true,
         mirrors: &[
             EcosystemMirrorDef {
                 name: "阿里云",
@@ -155,6 +161,7 @@ pub const ECOSYSTEMS: &[EcosystemDef] = &[
         title: "Hugging Face",
         note: "设置用户环境变量 HF_ENDPOINT（全局生效，需新开终端）",
         apply_label: "复制环境变量命令",
+        supports_toggle: true,
         mirrors: &[EcosystemMirrorDef {
             name: "hf-mirror",
             mirror_url: "https://hf-mirror.com",
@@ -167,6 +174,7 @@ pub const ECOSYSTEMS: &[EcosystemDef] = &[
         title: "Rustup 工具链",
         note: "设置 RUSTUP_DIST_SERVER / UPDATE_ROOT（全局生效，需新开终端）",
         apply_label: "复制环境变量命令",
+        supports_toggle: true,
         mirrors: &[
             EcosystemMirrorDef {
                 name: "清华 TUNA",
@@ -228,6 +236,7 @@ pub async fn probe_all_ecosystems() -> Vec<EcosystemStatus> {
             title: eco.title.to_string(),
             note: eco.note.to_string(),
             apply_label: eco.apply_label.to_string(),
+            supports_toggle: eco.supports_toggle,
             best,
             mirrors: results,
         });
@@ -256,6 +265,7 @@ pub fn initial_ecosystem_list() -> Vec<EcosystemStatus> {
                 title: eco.title.to_string(),
                 note: eco.note.to_string(),
                 apply_label: eco.apply_label.to_string(),
+                supports_toggle: eco.supports_toggle,
                 best: None,
                 mirrors,
             }

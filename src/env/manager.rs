@@ -229,13 +229,10 @@ impl EnvManager {
         let keys_for_eco: &[&str] = match eco_id {
             "npm" => &["npm:registry"],
             "pypi" => &["pip:global.index-url", "env:UV_DEFAULT_INDEX"],
-            "cargo" => &[
-                "env:CARGO_SOURCE_CRATES_IO_REPLACE_WITH",
-                "env:CARGO_SOURCE_DEV_ACCEL_REGISTRY",
-            ],
             "go" => &["go:GOPROXY"],
             "hf" => &["env:HF_ENDPOINT"],
             "rustup" => &["env:RUSTUP_DIST_SERVER", "env:RUSTUP_UPDATE_ROOT"],
+            "cargo" => anyhow::bail!("Cargo 不自动改写 ~/.cargo/config.toml，请点击卡片下方按钮复制配置片段"),
             _ => anyhow::bail!("不支持的生态标识: {eco_id}"),
         };
 
@@ -257,12 +254,6 @@ impl EnvManager {
                         snap.entries.push(pip_entry);
                     }
                     snap.entries.push(apply_user_env("UV_DEFAULT_INDEX", url)?);
-                }
-                "cargo" => {
-                    snap.entries
-                        .push(apply_user_env("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", "dev_accel")?);
-                    snap.entries
-                        .push(apply_user_env("CARGO_SOURCE_DEV_ACCEL_REGISTRY", url)?);
                 }
                 "go" => snap.entries.push(apply_goproxy(url)?),
                 "hf" => snap.entries.push(apply_user_env("HF_ENDPOINT", url)?),

@@ -289,6 +289,12 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
             <span>${m.ok ? m.latency_ms + ' ms' : (m.latency_ms ? '不可用' : '测速中...')}</span>
           </div>`
         ).join('');
+        const toggleHtml = eco.supports_toggle
+          ? `<label class="switch">
+               <input type="checkbox" ${isOn ? 'checked' : ''} ${best || isOn ? '' : 'disabled'} onchange="toggleEco('${eco.id}', '${eco.title}', this.checked)" />
+               <span class="slider"></span>
+             </label>`
+          : `<span class="badge direct">手动粘贴</span>`;
         return `
           <div class="card">
             <div class="card-head">
@@ -296,10 +302,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
                 <span class="card-title">${eco.title}</span>
                 <span class="badge ${best ? 'ok' : 'direct'}" style="margin-left:6px;">${best ? best.name + ' ' + best.latency_ms + 'ms' : '测速中'}</span>
               </div>
-              <label class="switch">
-                <input type="checkbox" ${isOn ? 'checked' : ''} ${best || isOn ? '' : 'disabled'} onchange="toggleEco('${eco.id}', '${eco.title}', this.checked)" />
-                <span class="slider"></span>
-              </label>
+              ${toggleHtml}
             </div>
             <div class="card-desc">${eco.note}</div>
             <div style="margin-bottom:12px;">${rows}</div>
