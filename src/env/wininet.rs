@@ -3,8 +3,11 @@ use crate::env::state::TakeoverEntry;
 use anyhow::Result;
 use std::path::Path;
 
-const WININET_REG_PATH: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+#[cfg(windows)]
+const WININET_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+#[cfg(windows)]
 const AUTO_CONFIG_VALUE: &str = "AutoConfigURL";
+#[cfg(windows)]
 const ROOT_CA_CN: &str = "dev-accel Local Root CA";
 
 /// 通知 Windows WinINET 立即刷新代理设置（使 PAC 变更对浏览器和 winget 立刻生效）
@@ -14,36 +17,44 @@ pub fn notify_wininet_refresh() {
         InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
     };
     unsafe {
-        InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, std::ptr::null_mut(), 0);
-        InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_REFRESH, std::ptr::null_mut(), 0);
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            std::ptr::null_mut(),
+            0,
+        );
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_REFRESH,
+            std::ptr::null_mut(),
+            0,
+        );
     }
 }
 
 #[cfg(not(windows))]
 pub fn notify_wininet_refresh() {}
 
-/// 读取当前用户的 Windows WinINET `AutoConfigURL` (PAC) 配置（空字符串视为 None）
+/// 读取当前用户的 Windows WinINET `AutoConfigURL` (PAC) 配置（使用 `winreg` 原生 API，空字符串视为 None）
 #[cfg(windows)]
 pub fn get_pac_url() -> Result<Option<String>> {
-    let output = silent_command("reg")
-        .args(["query", WININET_REG_PATH, "/v", AUTO_CONFIG_VALUE])
-        .output()?;
-    if !output.status.success() {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(key) = hkcu.open_subkey(WININET_SUBKEY) else {
         return Ok(None);
+    };
+    let val: String = match key.get_value(AUTO_CONFIG_VALUE) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        if line.contains(AUTO_CONFIG_VALUE) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 {
-                let val = parts[2..].join(" ").trim().to_string();
-                if !val.is_empty() {
-                    return Ok(Some(val));
-                }
-            }
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(not(windows))]
@@ -54,16 +65,15 @@ pub fn get_pac_url() -> Result<Option<String>> {
 /// 检测系统是否开启了全局代理（如 Clash/v2ray）
 #[cfg(windows)]
 pub fn is_global_proxy_enabled() -> bool {
-    let output = silent_command("reg")
-        .args(["query", WININET_REG_PATH, "/v", "ProxyEnable"])
-        .output();
-    if let Ok(o) = output {
-        if o.status.success() {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            return stdout.contains("0x1");
-        }
-    }
-    false
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(key) = hkcu.open_subkey(WININET_SUBKEY) else {
+        return false;
+    };
+    let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+    enabled != 0
 }
 
 #[cfg(not(windows))]
@@ -74,23 +84,13 @@ pub fn is_global_proxy_enabled() -> bool {
 /// 接管 Windows WinINET PAC (`AutoConfigURL`)，并广播刷新
 #[cfg(windows)]
 pub fn apply_pac_url(pac_url: &str) -> Result<TakeoverEntry> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+    use winreg::RegKey;
+
     let original = get_pac_url()?;
-    let status = silent_command("reg")
-        .args([
-            "add",
-            WININET_REG_PATH,
-            "/v",
-            AUTO_CONFIG_VALUE,
-            "/t",
-            "REG_SZ",
-            "/d",
-            pac_url,
-            "/f",
-        ])
-        .status()?;
-    if !status.success() {
-        anyhow::bail!("failed to set Windows AutoConfigURL");
-    }
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey_with_flags(WININET_SUBKEY, KEY_WRITE)?;
+    key.set_value(AUTO_CONFIG_VALUE, &pac_url)?;
     notify_wininet_refresh();
     Ok(TakeoverEntry {
         key: "wininet:AutoConfigURL".to_string(),
@@ -111,33 +111,19 @@ pub fn apply_pac_url(pac_url: &str) -> Result<TakeoverEntry> {
 /// 安全还原 Windows WinINET PAC（仅当当前值仍等于本程序写入值时才还原）
 #[cfg(windows)]
 pub fn restore_pac_url(entry: &TakeoverEntry) -> Result<bool> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+    use winreg::RegKey;
+
     let current = get_pac_url()?;
     if !entry.can_safely_restore(current.as_deref()) {
         return Ok(false);
     }
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey_with_flags(WININET_SUBKEY, KEY_WRITE)?;
     match &entry.original_value {
-        Some(orig) => {
-            let status = silent_command("reg")
-                .args([
-                    "add",
-                    WININET_REG_PATH,
-                    "/v",
-                    AUTO_CONFIG_VALUE,
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    orig,
-                    "/f",
-                ])
-                .status()?;
-            if !status.success() {
-                anyhow::bail!("failed to restore Windows AutoConfigURL");
-            }
-        }
+        Some(orig) => key.set_value(AUTO_CONFIG_VALUE, orig)?,
         None => {
-            let _ = silent_command("reg")
-                .args(["delete", WININET_REG_PATH, "/v", AUTO_CONFIG_VALUE, "/f"])
-                .status()?;
+            let _ = key.delete_value(AUTO_CONFIG_VALUE);
         }
     }
     notify_wininet_refresh();
@@ -168,7 +154,12 @@ pub fn is_user_root_ca_installed() -> bool {
 #[cfg(windows)]
 pub fn install_user_root_ca(root_cert_path: &Path) -> Result<()> {
     let status = silent_command("certutil")
-        .args(["-user", "-addstore", "Root", &root_cert_path.to_string_lossy()])
+        .args([
+            "-user",
+            "-addstore",
+            "Root",
+            &root_cert_path.to_string_lossy(),
+        ])
         .status()?;
     if !status.success() {
         anyhow::bail!("certutil failed to install root CA into CurrentUser\\Root");

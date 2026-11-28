@@ -1,65 +1,27 @@
 use crate::env::runtime::default_app_data_dir;
 use anyhow::Result;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
-const MAX_LOG_SIZE_BYTES: u64 = 5 * 1024 * 1024;
+/// 返回默认运行日志目录：`%LOCALAPPDATA%\dev-accel\logs\`
+pub fn default_log_dir() -> PathBuf {
+    default_app_data_dir().join("logs")
+}
 
-/// 返回默认运行日志文件路径：`%LOCALAPPDATA%\dev-accel\logs\dev-accel.log`
+/// 返回默认运行日志路径提示（按天轮转：`dev-accel.log.YYYY-MM-DD`）
 pub fn default_log_path() -> PathBuf {
-    default_app_data_dir().join("logs").join("dev-accel.log")
+    default_log_dir().join("dev-accel.log")
 }
 
-struct SharedFileWriter {
-    file: Mutex<File>,
-}
-
-struct LockedFileGuard<'a>(std::sync::MutexGuard<'a, File>);
-
-impl Write for LockedFileGuard<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
-    }
-}
-
-impl<'a> MakeWriter<'a> for SharedFileWriter {
-    type Writer = LockedFileGuard<'a>;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        LockedFileGuard(self.file.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-}
-
-/// 初始化双路运行日志：同时输出到控制台（stderr）和持久化日志文件（超 5MB 自动轮转 `.log.1`）
+/// 初始化双路运行日志：控制台（stderr）+ `tracing-appender` 按天自动轮转日志文件
 pub fn init_logging() -> Result<PathBuf> {
-    let log_path = default_log_path();
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let log_dir = default_log_dir();
+    std::fs::create_dir_all(&log_dir)?;
 
-    // 简单按大小轮转，避免常驻运行日志文件无限膨胀
-    if let Ok(meta) = fs::metadata(&log_path) {
-        if meta.len() >= MAX_LOG_SIZE_BYTES {
-            let backup = log_path.with_extension("log.1");
-            let _ = fs::remove_file(&backup);
-            let _ = fs::rename(&log_path, &backup);
-        }
-    }
-
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)?;
+    let file_appender = tracing_appender::rolling::daily(&log_dir, "dev-accel.log");
 
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("dev_accel=info,warn"));
@@ -71,9 +33,7 @@ pub fn init_logging() -> Result<PathBuf> {
     let file_layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .with_target(true)
-        .with_writer(SharedFileWriter {
-            file: Mutex::new(file),
-        });
+        .with_writer(file_appender);
 
     let _ = tracing_subscriber::registry()
         .with(env_filter)
@@ -81,5 +41,5 @@ pub fn init_logging() -> Result<PathBuf> {
         .with(file_layer)
         .try_init();
 
-    Ok(log_path)
+    Ok(default_log_path())
 }

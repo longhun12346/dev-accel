@@ -1,11 +1,13 @@
 use crate::core::model::MirrorNode;
-use crate::env::runtime::{default_app_data_dir, silent_command};
+use crate::env::runtime::default_app_data_dir;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-const RUN_REG_PATH: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
 const RUN_VALUE_NAME: &str = "dev-accel";
 
 /// 用户持久化偏好（保存于 `%LOCALAPPDATA%\dev-accel\config.json`）
@@ -132,14 +134,17 @@ pub async fn fetch_remote_mirrors(
     anyhow::bail!("无法拉取远程候选池清单: {remote_url}")
 }
 
-/// 检测是否已开启 Windows 开机自启
+/// 检测是否已开启 Windows 开机自启（使用 `winreg` 原生 API）
 #[cfg(windows)]
 pub fn is_autostart_enabled() -> bool {
-    silent_command("reg")
-        .args(["query", RUN_REG_PATH, "/v", RUN_VALUE_NAME])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(key) = hkcu.open_subkey(RUN_SUBKEY) else {
+        return false;
+    };
+    key.get_value::<String, _>(RUN_VALUE_NAME).is_ok()
 }
 
 #[cfg(not(windows))]
@@ -150,29 +155,17 @@ pub fn is_autostart_enabled() -> bool {
 /// 设置或取消 Windows 开机静默自启（`"<exe>" serve --silent`）
 #[cfg(windows)]
 pub fn set_autostart(enabled: bool) -> Result<()> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey_with_flags(RUN_SUBKEY, KEY_WRITE)?;
     if enabled {
         let exe = std::env::current_exe()?;
         let cmd_val = format!("\"{}\" serve --silent", exe.display());
-        let status = silent_command("reg")
-            .args([
-                "add",
-                RUN_REG_PATH,
-                "/v",
-                RUN_VALUE_NAME,
-                "/t",
-                "REG_SZ",
-                "/d",
-                &cmd_val,
-                "/f",
-            ])
-            .status()?;
-        if !status.success() {
-            anyhow::bail!("设置开机自启失败");
-        }
+        key.set_value(RUN_VALUE_NAME, &cmd_val)?;
     } else {
-        let _ = silent_command("reg")
-            .args(["delete", RUN_REG_PATH, "/v", RUN_VALUE_NAME, "/f"])
-            .status()?;
+        let _ = key.delete_value(RUN_VALUE_NAME);
     }
     Ok(())
 }

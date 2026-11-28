@@ -2,31 +2,29 @@ use crate::env::runtime::silent_command;
 use crate::env::state::TakeoverEntry;
 use anyhow::Result;
 
-const USER_ENV_REG_PATH: &str = r"HKCU\Environment";
+#[cfg(windows)]
+const USER_ENV_SUBKEY: &str = "Environment";
 
-/// 读取当前用户环境变量（`HKCU\Environment`）
+/// 读取当前用户环境变量（`HKCU\Environment`，使用 `winreg` 原生 API）
 #[cfg(windows)]
 pub fn get_user_env(name: &str) -> Result<Option<String>> {
-    let output = silent_command("reg")
-        .args(["query", USER_ENV_REG_PATH, "/v", name])
-        .output()?;
-    if !output.status.success() {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(key) = hkcu.open_subkey(USER_ENV_SUBKEY) else {
         return Ok(None);
+    };
+    let val: String = match key.get_value(name) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with(name) {
-            let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            if parts.len() >= 3 {
-                let val = parts[2..].join(" ").trim().to_string();
-                if !val.is_empty() {
-                    return Ok(Some(val));
-                }
-            }
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(not(windows))]
@@ -37,23 +35,13 @@ pub fn get_user_env(_name: &str) -> Result<Option<String>> {
 /// 写入当前用户环境变量并广播 `WM_SETTINGCHANGE`
 #[cfg(windows)]
 pub fn apply_user_env(name: &str, value: &str) -> Result<TakeoverEntry> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+    use winreg::RegKey;
+
     let original = get_user_env(name)?;
-    let status = silent_command("reg")
-        .args([
-            "add",
-            USER_ENV_REG_PATH,
-            "/v",
-            name,
-            "/t",
-            "REG_SZ",
-            "/d",
-            value,
-            "/f",
-        ])
-        .status()?;
-    if !status.success() {
-        anyhow::bail!("failed to set user env {name}");
-    }
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey_with_flags(USER_ENV_SUBKEY, KEY_WRITE)?;
+    key.set_value(name, &value)?;
     broadcast_env_change();
     Ok(TakeoverEntry {
         key: format!("env:{name}"),
@@ -74,6 +62,9 @@ pub fn apply_user_env(name: &str, value: &str) -> Result<TakeoverEntry> {
 /// 安全还原当前用户环境变量
 #[cfg(windows)]
 pub fn restore_user_env(entry: &TakeoverEntry) -> Result<bool> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+    use winreg::RegKey;
+
     let Some(name) = entry.key.strip_prefix("env:") else {
         return Ok(false);
     };
@@ -81,29 +72,12 @@ pub fn restore_user_env(entry: &TakeoverEntry) -> Result<bool> {
     if !entry.can_safely_restore(current.as_deref()) {
         return Ok(false);
     }
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey_with_flags(USER_ENV_SUBKEY, KEY_WRITE)?;
     match &entry.original_value {
-        Some(orig) => {
-            let status = silent_command("reg")
-                .args([
-                    "add",
-                    USER_ENV_REG_PATH,
-                    "/v",
-                    name,
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    orig,
-                    "/f",
-                ])
-                .status()?;
-            if !status.success() {
-                anyhow::bail!("failed to restore user env {name}");
-            }
-        }
+        Some(orig) => key.set_value(name, orig)?,
         None => {
-            let _ = silent_command("reg")
-                .args(["delete", USER_ENV_REG_PATH, "/v", name, "/f"])
-                .status()?;
+            let _ = key.delete_value(name);
         }
     }
     broadcast_env_change();

@@ -187,7 +187,13 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
     });
 
     if !no_tray {
-        spawn_tray_thread(ui_url.clone(), port, token.clone());
+        spawn_tray_thread(
+            ui_url.clone(),
+            port,
+            Arc::clone(&scheduler),
+            server.env_manager(),
+            tokio::runtime::Handle::current(),
+        );
         if !silent {
             // 稍微等待 150ms 确保本地端口监听就绪后立即打开 Web 控制台
             let url_to_open = ui_url.clone();

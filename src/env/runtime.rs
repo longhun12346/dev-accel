@@ -52,16 +52,7 @@ pub fn silent_command(program: &str) -> std::process::Command {
     cmd
 }
 
-/// 打开默认浏览器访问指定 URL
+/// 使用系统默认浏览器打开 URL（底层直接调用 ShellExecuteW，不经过 cmd.exe，无特殊字符转义风险）
 pub fn open_in_browser(url: &str) {
-    #[cfg(windows)]
-    {
-        let _ = silent_command("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = url;
-    }
+    let _ = open::that_detached(url);
 }
