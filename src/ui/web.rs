@@ -5,7 +5,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>dev-accel 控制台</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%230f2355'/%3E%3Cstop offset='100%25' stop-color='%2338bdf8'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='1.5' y='1.5' width='29' height='29' rx='7' fill='url(%23g)' stroke='%237dd3fc' stroke-opacity='.5'/%3E%3Cpolygon points='18.5,5 9.5,17.2 15.5,17.2 13.2,27 22.5,14.5 16.5,14.5' fill='%23fff'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1.5' y='1.5' width='29' height='29' rx='7' fill='%230f172a' stroke='%2314b8a6' stroke-width='1.5'/%3E%3Cpolygon points='7.4,8 11.8,8 17.6,16 11.8,24 7.4,24 13.1,16' fill='%2310b981'/%3E%3Cpolygon points='15.7,8 20.2,8 25.9,16 20.2,24 15.7,24 21.4,16' fill='%2338bdf8'/%3E%3C/svg%3E" />
   <style>
     :root {
       --bg: #0b1120; --panel: #111827; --card: #1e293b; --border: #334155;

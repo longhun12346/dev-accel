@@ -1,28 +1,35 @@
 #[cfg(windows)]
 fn build_tray_rgba_icon() -> Vec<u8> {
-    // 32x32 抗锯齿渐变圆角徽章（深蓝 -> 亮青）+ 居中锐利闪电加速符号
+    // 32x32 暗夜黑曜石圆角底 + 翡翠绿/亮青双快进箭头 (>>) 极客加速风格（与 exe 图标及 Favicon 统一）
     const SIZE: usize = 32;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
 
-    // 闪电多边形顶点（归一化到 32x32 坐标系，居中偏锐利）
-    let bolt_poly: &[(f32, f32)] = &[
-        (18.5, 5.0),
-        (9.5, 17.2),
-        (15.5, 17.2),
-        (13.2, 27.0),
-        (22.5, 14.5),
-        (16.5, 14.5),
+    let c1: &[(f32, f32)] = &[
+        (0.23, 0.25),
+        (0.37, 0.25),
+        (0.55, 0.50),
+        (0.37, 0.75),
+        (0.23, 0.75),
+        (0.41, 0.50),
+    ];
+    let c2: &[(f32, f32)] = &[
+        (0.49, 0.25),
+        (0.63, 0.25),
+        (0.81, 0.50),
+        (0.63, 0.75),
+        (0.49, 0.75),
+        (0.67, 0.50),
     ];
 
-    let point_in_poly = |px: f32, py: f32, poly: &[(f32, f32)]| -> bool {
+    let in_poly = |px: f32, py: f32, poly: &[(f32, f32)]| -> bool {
         let mut inside = false;
         let mut j = poly.len() - 1;
         for i in 0..poly.len() {
             let (xi, yi) = poly[i];
             let (xj, yj) = poly[j];
-            let intersect = ((yi > py) != (yj > py))
-                && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-6) + xi);
-            if intersect {
+            if ((yi > py) != (yj > py))
+                && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-6) + xi)
+            {
                 inside = !inside;
             }
             j = i;
@@ -30,7 +37,6 @@ fn build_tray_rgba_icon() -> Vec<u8> {
         inside
     };
 
-    // 4x4 超采样抗锯齿
     for y in 0..SIZE {
         for x in 0..SIZE {
             let mut r_acc = 0.0f32;
@@ -40,35 +46,35 @@ fn build_tray_rgba_icon() -> Vec<u8> {
 
             for sy in 0..4 {
                 for sx in 0..4 {
-                    let px = x as f32 + (sx as f32 + 0.5) * 0.25;
-                    let py = y as f32 + (sy as f32 + 0.5) * 0.25;
+                    let px = (x as f32 + (sx as f32 + 0.5) * 0.25) / SIZE as f32;
+                    let py = (y as f32 + (sy as f32 + 0.5) * 0.25) / SIZE as f32;
 
-                    // 圆角矩形 SDF（半宽 14.5，圆角半径 7.0）
-                    let cx = (px - 16.0).abs() - 7.5;
-                    let cy = (py - 16.0).abs() - 7.5;
-                    let dist = cx.max(0.0).hypot(cy.max(0.0)) + cx.max(cy).min(0.0) - 7.0;
+                    let cx = (px - 0.5).abs() - 0.24;
+                    let cy = (py - 0.5).abs() - 0.24;
+                    let dist = cx.max(0.0).hypot(cy.max(0.0)) + cx.max(cy).min(0.0) - 0.22;
                     if dist > 0.0 {
                         continue;
                     }
 
-                    // 线性对角渐变：#0f172a (左上) -> #0284c7 (中) -> #38bdf8 (右下)
-                    let t = ((px + py) / 64.0).clamp(0.0, 1.0);
-                    let mut r = 15.0 + (56.0 - 15.0) * t;
-                    let mut g = 35.0 + (189.0 - 35.0) * t;
-                    let mut b = 85.0 + (248.0 - 85.0) * t;
+                    let t = (px * 0.4 + py * 0.6).clamp(0.0, 1.0);
+                    let mut r = 11.0 + (30.0 - 11.0) * t;
+                    let mut g = 17.0 + (41.0 - 17.0) * t;
+                    let mut b = 32.0 + (59.0 - 32.0) * t;
 
-                    // 外圈 1px 细腻高光描边
-                    if dist > -1.1 {
-                        r = (r + 55.0).min(255.0);
-                        g = (g + 55.0).min(255.0);
-                        b = (b + 40.0).min(255.0);
+                    if dist > -0.04 {
+                        r = 20.0 + 18.0 * px;
+                        g = 184.0 + 30.0 * (1.0 - py);
+                        b = 166.0 + 50.0 * px;
                     }
 
-                    // 闪电前景（纯白带微暖高光）
-                    if point_in_poly(px, py, bolt_poly) {
-                        r = 255.0;
-                        g = 255.0;
-                        b = 255.0;
+                    if in_poly(px, py, c1) {
+                        r = 16.0 + 29.0 * py;
+                        g = 185.0 + 27.0 * py;
+                        b = 129.0 + 62.0 * py;
+                    } else if in_poly(px, py, c2) {
+                        r = 56.0 + 140.0 * (1.0 - py);
+                        g = 220.0 + 28.0 * (1.0 - py);
+                        b = 248.0;
                     }
 
                     r_acc += r;
