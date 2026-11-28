@@ -1,34 +1,92 @@
 #[cfg(windows)]
 fn build_tray_rgba_icon() -> Vec<u8> {
-    // 16x16 圆角深蓝底 + 亮白色闪电加速符号（零外部图片依赖，辨识度清晰）
-    let mut rgba = vec![0u8; 16 * 16 * 4];
-    let set_px = |buf: &mut [u8], x: usize, y: usize, color: [u8; 4]| {
-        let idx = (y * 16 + x) * 4;
-        buf[idx..idx + 4].copy_from_slice(&color);
+    // 32x32 抗锯齿渐变圆角徽章（深蓝 -> 亮青）+ 居中锐利闪电加速符号
+    const SIZE: usize = 32;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+
+    // 闪电多边形顶点（归一化到 32x32 坐标系，居中偏锐利）
+    let bolt_poly: &[(f32, f32)] = &[
+        (18.5, 5.0),
+        (9.5, 17.2),
+        (15.5, 17.2),
+        (13.2, 27.0),
+        (22.5, 14.5),
+        (16.5, 14.5),
+    ];
+
+    let point_in_poly = |px: f32, py: f32, poly: &[(f32, f32)]| -> bool {
+        let mut inside = false;
+        let mut j = poly.len() - 1;
+        for i in 0..poly.len() {
+            let (xi, yi) = poly[i];
+            let (xj, yj) = poly[j];
+            let intersect = ((yi > py) != (yj > py))
+                && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-6) + xi);
+            if intersect {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
     };
 
-    let bg = [0x0ea, 0x5e, 0xe9, 0xff]; // #0ea5e9 天蓝底
-    let fg = [0xff, 0xff, 0xff, 0xff]; // 白色闪电
+    // 4x4 超采样抗锯齿
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let mut r_acc = 0.0f32;
+            let mut g_acc = 0.0f32;
+            let mut b_acc = 0.0f32;
+            let mut a_acc = 0.0f32;
 
-    for y in 0..16 {
-        for x in 0..16 {
-            // 裁去四个 2x2 圆角
-            let corner = !(2..=13).contains(&x) && !(2..=13).contains(&y);
-            if !corner {
-                set_px(&mut rgba, x, y, bg);
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let px = x as f32 + (sx as f32 + 0.5) * 0.25;
+                    let py = y as f32 + (sy as f32 + 0.5) * 0.25;
+
+                    // 圆角矩形 SDF（半宽 14.5，圆角半径 7.0）
+                    let cx = (px - 16.0).abs() - 7.5;
+                    let cy = (py - 16.0).abs() - 7.5;
+                    let dist = cx.max(0.0).hypot(cy.max(0.0)) + cx.max(cy).min(0.0) - 7.0;
+                    if dist > 0.0 {
+                        continue;
+                    }
+
+                    // 线性对角渐变：#0f172a (左上) -> #0284c7 (中) -> #38bdf8 (右下)
+                    let t = ((px + py) / 64.0).clamp(0.0, 1.0);
+                    let mut r = 15.0 + (56.0 - 15.0) * t;
+                    let mut g = 35.0 + (189.0 - 35.0) * t;
+                    let mut b = 85.0 + (248.0 - 85.0) * t;
+
+                    // 外圈 1px 细腻高光描边
+                    if dist > -1.1 {
+                        r = (r + 55.0).min(255.0);
+                        g = (g + 55.0).min(255.0);
+                        b = (b + 40.0).min(255.0);
+                    }
+
+                    // 闪电前景（纯白带微暖高光）
+                    if point_in_poly(px, py, bolt_poly) {
+                        r = 255.0;
+                        g = 255.0;
+                        b = 255.0;
+                    }
+
+                    r_acc += r;
+                    g_acc += g;
+                    b_acc += b;
+                    a_acc += 255.0;
+                }
+            }
+
+            let idx = (y * SIZE + x) * 4;
+            if a_acc > 0.0 {
+                let samples = a_acc / 255.0;
+                rgba[idx] = (r_acc / samples).round() as u8;
+                rgba[idx + 1] = (g_acc / samples).round() as u8;
+                rgba[idx + 2] = (b_acc / samples).round() as u8;
+                rgba[idx + 3] = (a_acc / 16.0).round() as u8;
             }
         }
-    }
-
-    // 绘制居中闪电符号
-    let bolt: &[(usize, usize)] = &[
-        (9, 2), (8, 3), (9, 3), (7, 4), (8, 4), (6, 5), (7, 5), (5, 6), (6, 6),
-        (5, 7), (6, 7), (7, 7), (8, 7), (9, 7), (10, 7),
-        (8, 8), (9, 8), (10, 8),
-        (8, 9), (9, 9), (7, 10), (8, 10), (7, 11), (8, 11), (6, 12), (7, 12), (6, 13),
-    ];
-    for &(x, y) in bolt {
-        set_px(&mut rgba, x, y, fg);
     }
     rgba
 }
@@ -50,7 +108,7 @@ pub fn spawn_tray_thread(ui_url: String, port: u16, api_token: String) {
         unsafe {
             let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         }
-        let icon = match Icon::from_rgba(build_tray_rgba_icon(), 16, 16) {
+        let icon = match Icon::from_rgba(build_tray_rgba_icon(), 32, 32) {
             Ok(i) => i,
             Err(e) => {
                 warn!(error = %e, "failed to create tray icon image");
