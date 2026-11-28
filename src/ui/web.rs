@@ -345,7 +345,9 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     function bestText(capName) {
       const cap = stateData?.capabilities?.find(c => c.capability === capName);
       const best = cap?.nodes?.find(n => n.ok);
-      return best ? `最优: ${best.id} (${best.latency_ms}ms)` : '暂无可用镜像（直连兜底）';
+      if (best) return `最优: ${best.id} (${best.latency_ms}ms)`;
+      const allUnprobed = cap?.nodes?.length > 0 && cap.nodes.every(n => n.reason === 'unprobed');
+      return allUnprobed ? '正在测速中...' : '暂无可用镜像（直连兜底）';
     }
 
     function renderNodes() {
@@ -416,7 +418,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     }
 
     loadStatus();
-    setInterval(loadStatus, 5000);
+    setInterval(loadStatus, 2000);
   </script>
 </body>
 </html>

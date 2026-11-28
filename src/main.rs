@@ -12,7 +12,6 @@ use dev_accel::env::state::EnvStateSnapshot;
 use dev_accel::env::watchdog::{
     default_state_path, is_process_alive, restore_snapshot, run_watchdog_loop, spawn_watchdog,
 };
-use dev_accel::env::wininet::is_user_root_ca_installed;
 use dev_accel::gateway::server::GatewayServer;
 use dev_accel::logging::init_logging;
 use dev_accel::ui::tray::spawn_tray_thread;
@@ -118,56 +117,7 @@ async fn run_serve(port: u16, no_tray: bool) -> Result<()> {
     let prober = Prober::new(Duration::from_secs(8))?;
     let scheduler = Arc::new(Scheduler::new(default_nodes(), prober));
 
-    println!("正在执行启动期并发探活...");
-    match scheduler.probe_direct_github().await {
-        Some(ms) if scheduler.should_prefer_direct_github().await => {
-            println!("  [DIRECT] github-direct    -> {ms}ms（直连达标，自动直连优先）");
-        }
-        Some(ms) => {
-            println!("  [DIRECT] github-direct    -> {ms}ms（偏慢，启用加速节点）");
-        }
-        None => {
-            println!("  [DIRECT] github-direct    -> 不可达/超时（启用加速节点）");
-        }
-    }
-    for cap in [
-        Capability::GithubRelease,
-        Capability::GithubRaw,
-        Capability::GitClone,
-        Capability::DockerRegistry,
-    ] {
-        let _ = scheduler.probe_capability(cap, 8).await;
-        let top = scheduler.select_candidates(cap, 1).await;
-        if let Some(best) = top.first() {
-            println!(
-                "  [READY] {:<16} -> {} ({}ms)",
-                cap.as_str(),
-                best.node.id,
-                best.health.latency_ms
-            );
-        } else {
-            println!("  [WARN]  {:<16} -> 暂无可用镜像节点，将回退直连", cap.as_str());
-        }
-    }
-
-    // 启动后在后台异步探测 npm / PyPI / Cargo / Go / HF / Rustup 镜像源，不阻塞网关启动
-    let eco_scheduler = Arc::clone(&scheduler);
-    tokio::spawn(async move {
-        let _ = eco_scheduler.probe_ecosystems().await;
-    });
-
-    // 常驻期低频后台定时探活（每 20 分钟自动重测一次，应对网络切换与节点老化）
-    let bg_scheduler = Arc::clone(&scheduler);
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(20 * 60));
-        interval.tick().await; // 跳过启动期首次立即触发
-        loop {
-            interval.tick().await;
-            bg_scheduler.probe_all(8).await;
-        }
-    });
-
-    let server = Arc::new(GatewayServer::new(scheduler, port)?);
+    let server = Arc::new(GatewayServer::new(Arc::clone(&scheduler), port)?);
     let token = server.api_token().to_string();
     let ui_url = format!("http://127.0.0.1:{port}/ui?token={token}");
 
@@ -181,12 +131,26 @@ async fn run_serve(port: u16, no_tray: bool) -> Result<()> {
     .save_to(&runtime_path);
     let _ = spawn_watchdog(pid, &state_path);
 
+    // 4. 后台异步执行首轮全生态测速 + 每 20 分钟低频定时重测（完全不阻塞启动与打开面板）
+    let bg_scheduler = Arc::clone(&scheduler);
+    tokio::spawn(async move {
+        bg_scheduler.probe_all(8).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(20 * 60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            bg_scheduler.probe_all(8).await;
+        }
+    });
+
     if !no_tray {
         spawn_tray_thread(ui_url.clone());
-        // 首次启动（未安装受限根证书）时自动打开 Web 控制台引导；后续日常启动静默常驻托盘
-        if !is_user_root_ca_installed() {
-            open_in_browser(&ui_url);
-        }
+        // 稍微等待 150ms 确保本地端口监听就绪后立即打开 Web 控制台
+        let url_to_open = ui_url.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            open_in_browser(&url_to_open);
+        });
     }
 
     println!("\ndev-accel 本地网关已启动: http://127.0.0.1:{port}");
