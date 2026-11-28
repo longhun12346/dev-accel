@@ -30,17 +30,17 @@ use tracing::{debug, info, warn};
 
 pub type GatewayBody = BoxBody<Bytes, std::io::Error>;
 
-fn full_body(bytes: Bytes) -> GatewayBody {
+pub fn full_body(bytes: Bytes) -> GatewayBody {
     Full::new(bytes)
         .map_err(|never| match never {})
         .boxed()
 }
 
-fn stream_from_reqwest(resp: reqwest::Response) -> GatewayBody {
+pub fn stream_from_reqwest(resp: reqwest::Response) -> GatewayBody {
     let stream = resp
         .bytes_stream()
         .map_ok(Frame::data)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
+        .map_err(std::io::Error::other);
     StreamBody::new(stream).boxed()
 }
 
@@ -183,7 +183,7 @@ impl GatewayServer {
             self.traffic
                 .push(&method_str, uri_str, "docker-gateway", status < 400, status, "registry-v2")
                 .await;
-            return resp.map(|b| b.map_err(|never| match never {}).boxed());
+            return resp;
         }
 
         if path.starts_with("/gh/") {

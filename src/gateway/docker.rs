@@ -1,7 +1,7 @@
 use crate::core::model::Capability;
 use crate::core::scheduler::Scheduler;
+use crate::gateway::server::{full_body, stream_from_reqwest, GatewayBody};
 use bytes::Bytes;
-use http_body_util::Full;
 use hyper::header::{HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, USER_AGENT};
 use hyper::{Method, Request, Response, StatusCode};
 use reqwest::Client;
@@ -51,7 +51,7 @@ impl DockerGateway {
         })
     }
 
-    pub async fn handle_request(&self, req: Request<hyper::body::Incoming>) -> Response<Full<Bytes>> {
+    pub async fn handle_request(&self, req: Request<hyper::body::Incoming>) -> Response<GatewayBody> {
         let method = req.method().clone();
         let path_and_query = req
             .uri()
@@ -65,7 +65,7 @@ impl DockerGateway {
                 .status(StatusCode::OK)
                 .header("Docker-Distribution-Api-Version", "registry/2.0")
                 .header(CONTENT_TYPE, "application/json; charset=utf-8")
-                .body(Full::new(Bytes::from_static(b"{}")))
+                .body(full_body(Bytes::from_static(b"{}")))
                 .unwrap();
         }
 
@@ -127,7 +127,7 @@ impl DockerGateway {
         ua: &str,
         accept: Option<&str>,
         scope: Option<&str>,
-    ) -> Result<Response<Full<Bytes>>, (Option<u16>, String)> {
+    ) -> Result<Response<GatewayBody>, (Option<u16>, String)> {
         let base = base_url.trim_end_matches('/');
         let url = format!("{base}{path_and_query}");
 
@@ -206,12 +206,7 @@ impl DockerGateway {
             }
         }
 
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| (Some(status.as_u16()), format!("read-body: {e}")))?;
-
-        Ok(builder.body(Full::new(body)).unwrap())
+        Ok(builder.body(stream_from_reqwest(resp)).unwrap())
     }
 
     async fn send_once(
@@ -322,12 +317,12 @@ fn to_reqwest_method(m: &Method) -> reqwest::Method {
     reqwest::Method::from_bytes(m.as_str().as_bytes()).unwrap_or(reqwest::Method::GET)
 }
 
-fn text_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
+fn text_response(status: StatusCode, body: &'static str) -> Response<GatewayBody> {
     let _ = LOCATION; // keep import clean
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Full::new(Bytes::from_static(body.as_bytes())))
+        .body(full_body(Bytes::from_static(body.as_bytes())))
         .unwrap()
 }
 

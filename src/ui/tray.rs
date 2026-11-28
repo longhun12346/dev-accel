@@ -13,7 +13,7 @@ fn build_tray_rgba_icon() -> Vec<u8> {
     for y in 0..16 {
         for x in 0..16 {
             // 裁去四个 2x2 圆角
-            let corner = (x < 2 || x > 13) && (y < 2 || y > 13);
+            let corner = !(2..=13).contains(&x) && !(2..=13).contains(&y);
             if !corner {
                 set_px(&mut rgba, x, y, bg);
             }

@@ -105,7 +105,7 @@ impl Scheduler {
         };
 
         let prober = Arc::clone(&self.prober);
-        let outcomes: Vec<ProbeOutcome> = stream::iter(targets.into_iter())
+        let outcomes: Vec<ProbeOutcome> = stream::iter(targets)
             .map(move |node| {
                 let prober = Arc::clone(&prober);
                 async move { prober.probe(&node, cap).await }

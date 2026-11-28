@@ -51,23 +51,23 @@
 
 ### Milestone A：核心闭环与取代 `winget-accel` 基础（最高优先级）
 
-- [ ] **无参数双击默认启动 + 单实例锁 + `runtime.json`**
+- [x] **无参数双击默认启动 + 单实例锁 + `runtime.json`**
   - 双击 `dev-accel.exe` 默认启动本地网关与系统托盘；保留 `probe`、`doctor`、`restore`、`serve --no-tray`、`--no-env` 等 CLI 能力。
   - 启动时写入 `%LOCALAPPDATA%\dev-accel\runtime.json`（含 `pid`、`port`、带随机 Token 的 `ui_url`）；重复启动检测到存活实例时直接打开其 `ui_url` 后退出。
-- [ ] **本地两级 CA 持久化**
+- [x] **本地两级 CA 持久化**
   - 将 `LocalCaBundle`（Root 公钥 + 带 `Name Constraints` 的中间 CA）持久化至 `%LOCALAPPDATA%\dev-accel\ca\`，重启复用同一套证书。
-- [ ] **网关升级为真正流式转发（首包前容灾、首包后流式）**
+- [x] **网关升级为真正流式转发（首包前容灾、首包后流式）**
   - 将 GitHub 文件下载（含 `Range` 断点续传）与 Docker Blob 转发改造为 `StreamBody` 边下边传，恒定低内存占用。
   - 明确边界：拿到上游响应头之前遇到超时/`429`/`5xx` 立即切换下一个节点重试；收到 `200`/`206` 后立刻流式透传，大文件断点续传交由客户端 `Range` 配合。
-- [ ] **`winget` `wininet` 安全接管与还原（兼容 JSONC）**
+- [x] **`winget` `wininet` 安全接管与还原（兼容 JSONC）**
   - 读写 `%LOCALAPPDATA%\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\settings.json` 中的 `network.downloader = "wininet"`（实测本机默认值为 `"do"`），解析前需兼容剥离 JSONC 注释（`//` 与 `/* ... */`），并保留原文件备份与 `state.json` 防覆盖回滚。
-- [ ] **WinINET PAC 立即刷新通知与代理冲突保护**
+- [x] **WinINET PAC 立即刷新通知与代理冲突保护**
   - 接管或还原注册表 `AutoConfigURL` 后，调用 Win32 `InternetSetOptionW`（`INTERNET_OPTION_SETTINGS_CHANGED` + `INTERNET_OPTION_REFRESH`）通知系统与浏览器/`winget` 立刻生效。
   - **空字符串边界处理**：实测 Windows 注册表中 `AutoConfigURL` 可能存在但值为空字符串 `""`，读取时需将空字符串视为 `None`，避免误判为“已有自定义 PAC”。
   - **全局代理冲突提醒**：若检测到用户已开启全局代理（`ProxyEnable == 1` 且 `ProxyServer` 非空，如 Clash/v2ray），在体检和 Web 面板明确提示冲突风险，且不强行关闭用户的全局代理。
-- [ ] **本地根证书信任状态检测与一键卸载**
+- [x] **本地根证书信任状态检测与一键卸载**
   - 通过 `certutil -user -verifystore Root "dev-accel Local Root CA"` 退出码（`0` 为已信任，非 `0` 如 `NTE_NOT_FOUND` 为未安装）精准判断信任状态；卸载时调用 `certutil -user -delstore Root "dev-accel Local Root CA"`。
-- [ ] **看门狗 + 优雅退出完整闭环**
+- [x] **看门狗 + 优雅退出完整闭环**
   - 接管任何外部配置（PAC / `winget` / Git）前先持久化 `state.json` 并拉起 `dev-accel watchdog` 子进程。
   - 统一处理 `Ctrl+C` 与系统托盘“安全退出”信号，主动还原所有接管项并清理 `state.json` 与 `runtime.json`。
 
@@ -75,24 +75,23 @@
 
 交互设计原则：**平时藏在托盘零打扰，左键开面板、右键秒开关；首次一键引导不吓人，日常动态看得见，退出强杀全还原。**
 
-- [ ] **系统托盘增强**
-  - 左键单击直接打开 Web 控制台；右键菜单支持一键切换「GitHub & `winget` 加速」「Git Clone 加速」、重新测速与安全退出。
-  - 首次启动（未安装证书）自动打开面板引导，后续日常启动静默常驻托盘不弹浏览器。
-- [ ] **Web 面板重设计（3 个聚焦视图 + 即时 Toast 反馈）**
-  - **概览（默认首屏）**：顶部环境/代理冲突状态条 + 首次「一键开启推荐加速」引导 + 3 张场景卡片（GitHub & `winget` 开关、Git Clone 开关、Docker 一键复制 `daemon.json`）+ 底部最近 5 条请求动态。
-  - **节点测速**：按生态子 Tab（GitHub 下载 / Git Clone / Docker）分组展示直连基准、延迟/吞吐/评分与「立即重测」按钮。
-  - **日志与体检**：完整最近 50 条转发日志（按加速/直连/失败筛选）+ 本机体检结果 + 安全操作区（一键卸载根证书并还原全部配置）。
-- [ ] **直连测速与直连优先策略**
-  - 调度内核同步探测直连 GitHub 延迟/吞吐，达标时自动放行直连。
-- [ ] **常驻期低频后台探活 + 远程候选池刷新**
-  - 后台定时（如每 20 分钟）重测冷却结束的节点，防止常驻一整天后节点失效。
-  - 支持远程候选池 JSON 拉取与本地缓存（自举通过自身可用加速源拉取，失败则回退本地缓存/内置兜底）。
+- [x] **系统托盘增强**
+  - 左键单击直接打开 Web 控制台；右键菜单支持重新测速、还原配置与安全退出，重绘圆角闪电图标。
+  - 秒开本地网关并后台并发测速，完全不阻塞启动。
+- [x] **Web 面板重设计（4 个聚焦视图 + 即时 Toast 反馈）**
+  - **概览（默认首屏）**：顶部直连状态/代理冲突条 + 首次「一键开启推荐加速」引导 + 3 张场景卡片（GitHub & `winget` 开关、Git Clone 开关、Docker 一键复制 `daemon.json`）+ 一键「验证加速」与最近请求动态。
+  - **节点测速**：按生态子 Tab（GitHub 下载 / GitHub Raw / Git Clone / Docker）分组展示延迟/评分与「立即重测」按钮。
+  - **包管理器镜像**：覆盖 npm / PyPI / Cargo / Go / Hugging Face / Rustup 6 大生态本机实测与一键复制换源命令/配置片段。
+  - **日志与安全**：系统接管实时体检卡片 + 完整最近 60 条转发日志（按加速/直连/失败筛选）+ 一键安装/卸载根证书与还原全部配置。
+- [x] **直连测速与直连优先策略**
+  - 调度内核同步探测直连 GitHub 延迟，达标时自动放行直连。
+- [x] **常驻期低频后台探活**（远程候选池动态拉取留作 v0.2 演进）
+  - 后台定时每 20 分钟重测一次全生态节点与直连基准，防止常驻一整天后节点失效。
 
 ### Milestone C：真机验收与发版打磨
 
-- [ ] **真实场景端到端验收**
-  - `winget install` 下载 GitHub Release 大文件走流式加速；
-  - `git clone` 公开仓库走加速，带 Token/Cookie 的私有仓库与 `git push` 强制直连；
-  - 模拟任务管理器强杀 `dev-accel.exe`，验证看门狗自动还原 `AutoConfigURL`、`winget` `settings.json` 与 `git config`。
-- [ ] **Release 单文件发版优化**
-  - 评估 Windows 子系统隐藏黑框策略、LTO 体积裁剪与版本发布说明。
+- [x] **双层 E2E 测试体系**
+  - 离线确定性 Mock E2E（`tests/e2e_mock.rs`）：覆盖容灾切换、冷却、Range 206 流式转发、Docker 401→Token→302 剥离 Auth、凭证防泄露。
+  - 实网真机 E2E 验收脚本（`scripts/e2e-live.ps1`）：覆盖秒开、并发探活、CSRF 防护、`/api/verify`、GitHub Range 与 Docker manifest 真实拉取。
+- [x] **Release 单文件发版优化**
+  - 启用 `windows_subsystem = "windows"` 隐藏黑框（CLI 子命令自动 `AttachConsole`），LTO + `strip` + `opt-level = "z"` 精简为 ~4.1 MB 单文件。
