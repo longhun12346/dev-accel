@@ -22,7 +22,20 @@ use crate::logging::default_log_path;
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::HashMap;
-use tokio::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, RwLock};
+
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
+
+struct CachedSystemProbe {
+    fetched_at: Instant,
+    ca_installed: bool,
+    autostart_enabled: bool,
+    global_proxy_enabled: bool,
+    winget_downloader: String,
+    pac_url: String,
+    git_proxy: String,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EnvStatusView {
@@ -45,6 +58,7 @@ pub struct EnvStatusView {
 pub struct EnvManager {
     port: u16,
     snapshot: Mutex<EnvStateSnapshot>,
+    sys_cache: RwLock<Option<CachedSystemProbe>>,
 }
 
 impl EnvManager {
@@ -55,10 +69,86 @@ impl EnvManager {
                 pid: std::process::id(),
                 entries: Vec::new(),
             }),
+            sys_cache: RwLock::new(None),
         }
     }
 
+    async fn invalidate_sys_cache(&self) {
+        *self.sys_cache.write().await = None;
+    }
+
+    async fn read_system_probe(&self) -> (bool, bool, bool, String, String, String) {
+        {
+            let guard = self.sys_cache.read().await;
+            if let Some(c) = guard.as_ref() {
+                if c.fetched_at.elapsed() < STATUS_CACHE_TTL {
+                    return (
+                        c.ca_installed,
+                        c.autostart_enabled,
+                        c.global_proxy_enabled,
+                        c.winget_downloader.clone(),
+                        c.pac_url.clone(),
+                        c.git_proxy.clone(),
+                    );
+                }
+            }
+        }
+
+        // 在阻塞线程池中探测系统外部命令，避免阻塞 Tokio 事件循环
+        let probed = tokio::task::spawn_blocking(|| {
+            let wg_path = default_winget_settings_path();
+            CachedSystemProbe {
+                fetched_at: Instant::now(),
+                ca_installed: is_user_root_ca_installed(),
+                autostart_enabled: is_autostart_enabled(),
+                global_proxy_enabled: is_global_proxy_enabled(),
+                winget_downloader: get_winget_downloader(&wg_path)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "默认".into()),
+                pac_url: get_pac_url()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "未设置".into()),
+                git_proxy: get_global_git_config("http.https://github.com.proxy")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "未设置".into()),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| CachedSystemProbe {
+            fetched_at: Instant::now(),
+            ca_installed: false,
+            autostart_enabled: false,
+            global_proxy_enabled: false,
+            winget_downloader: "默认".into(),
+            pac_url: "未设置".into(),
+            git_proxy: "未设置".into(),
+        });
+
+        let out = (
+            probed.ca_installed,
+            probed.autostart_enabled,
+            probed.global_proxy_enabled,
+            probed.winget_downloader.clone(),
+            probed.pac_url.clone(),
+            probed.git_proxy.clone(),
+        );
+        *self.sys_cache.write().await = Some(probed);
+        out
+    }
+
     pub async fn status(&self) -> EnvStatusView {
+        let (
+            ca_installed,
+            autostart_enabled,
+            global_proxy_enabled,
+            winget_downloader,
+            pac_url,
+            git_proxy,
+        ) = self.read_system_probe().await;
+
         let snap = self.snapshot.lock().await;
         let github_accel_enabled = snap
             .entries
@@ -68,20 +158,6 @@ impl EnvManager {
             .entries
             .iter()
             .any(|e| e.key == "git:http.https://github.com.proxy");
-
-        let wg_path = default_winget_settings_path();
-        let winget_downloader = get_winget_downloader(&wg_path)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "默认".into());
-        let pac_url = get_pac_url()
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "未设置".into());
-        let git_proxy = get_global_git_config("http.https://github.com.proxy")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "未设置".into());
 
         let mut eco_enabled = HashMap::new();
         eco_enabled.insert(
@@ -116,9 +192,9 @@ impl EnvManager {
         );
 
         EnvStatusView {
-            ca_installed: is_user_root_ca_installed(),
-            autostart_enabled: is_autostart_enabled(),
-            global_proxy_enabled: is_global_proxy_enabled(),
+            ca_installed,
+            autostart_enabled,
+            global_proxy_enabled,
             github_accel_enabled,
             git_accel_enabled,
             docker_mirror_url: format!("http://127.0.0.1:{}", self.port),
@@ -131,8 +207,10 @@ impl EnvManager {
         }
     }
 
-    pub fn set_autostart_enabled(&self, enabled: bool) -> Result<()> {
-        set_autostart(enabled)
+    pub async fn set_autostart_enabled(&self, enabled: bool) -> Result<()> {
+        set_autostart(enabled)?;
+        self.invalidate_sys_cache().await;
+        Ok(())
     }
 
     /// 启动时自动按上次保存的 `config.json` 偏好恢复开启对应加速项（不重复弹错）
@@ -155,16 +233,19 @@ impl EnvManager {
         let _ = cfg.save_to(&path);
     }
 
-    pub fn install_ca(&self) -> Result<()> {
+    pub async fn install_ca(&self) -> Result<()> {
         let ca_dir = default_app_data_dir().join("ca");
         let _ = LocalCaBundle::load_or_generate(&ca_dir)?;
-        install_user_root_ca(&ca_dir.join("root-ca.crt"))
+        install_user_root_ca(&ca_dir.join("root-ca.crt"))?;
+        self.invalidate_sys_cache().await;
+        Ok(())
     }
 
-    pub fn uninstall_ca(&self) -> Result<()> {
+    pub async fn uninstall_ca(&self) -> Result<()> {
         if is_user_root_ca_installed() {
             uninstall_user_root_ca()?;
         }
+        self.invalidate_sys_cache().await;
         Ok(())
     }
 
@@ -205,6 +286,7 @@ impl EnvManager {
 
         self.persist_locked(&snap)?;
         self.update_user_config(|c| c.github_accel = enabled);
+        self.invalidate_sys_cache().await;
         Ok(())
     }
 
@@ -239,13 +321,14 @@ impl EnvManager {
 
         self.persist_locked(&snap)?;
         self.update_user_config(|c| c.git_accel = enabled);
+        self.invalidate_sys_cache().await;
         Ok(())
     }
 
     /// 一键开启推荐加速（安装受限根证书 + 开启 GitHub/winget + 开启 Git Clone）
     pub async fn enable_recommended(&self) -> Result<()> {
         if !is_user_root_ca_installed() {
-            self.install_ca()?;
+            self.install_ca().await?;
         }
         self.set_github_accel(true).await?;
         self.set_git_accel(true).await?;

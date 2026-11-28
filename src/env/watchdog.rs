@@ -9,6 +9,7 @@ use crate::env::wininet::restore_pac_url;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(not(windows))]
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -35,15 +36,11 @@ pub fn spawn_watchdog(parent_pid: u32, state_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 看门狗主循环：轮询监控目标 PID，进程消失后若 `state.json` 仍存在则执行安全回滚
+/// 看门狗主循环：Windows 下通过 Win32 `WaitForSingleObject` 零轮询阻塞等待目标 PID 退出（0% CPU），
+/// 进程消失后若 `state.json` 仍存在则立即执行安全回滚。
 pub fn run_watchdog_loop(target_pid: u32, state_path: &Path) -> Result<()> {
-    info!(target_pid, path = %state_path.display(), "watchdog started");
-    loop {
-        if !is_process_alive(target_pid) {
-            break;
-        }
-        std::thread::sleep(Duration::from_secs(2));
-    }
+    info!(target_pid, path = %state_path.display(), "watchdog started (zero-polling)");
+    wait_for_process_exit(target_pid);
 
     if let Some(snapshot) = EnvStateSnapshot::load_from(state_path)? {
         if snapshot.pid == target_pid {
@@ -54,6 +51,29 @@ pub fn run_watchdog_loop(target_pid: u32, state_path: &Path) -> Result<()> {
     }
     let _ = std::fs::remove_file(default_runtime_path());
     Ok(())
+}
+
+#[cfg(windows)]
+const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
+
+#[cfg(windows)]
+fn wait_for_process_exit(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE};
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !handle.is_null() {
+            WaitForSingleObject(handle, INFINITE);
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_process_exit(pid: u32) {
+    while is_process_alive(pid) {
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }
 
 /// 按快照安全还原所有接管项（仅还原当前值仍等于程序写入值的配置）
@@ -80,15 +100,17 @@ pub fn restore_snapshot(snapshot: &EnvStateSnapshot) {
 
 #[cfg(windows)]
 pub fn is_process_alive(pid: u32) -> bool {
-    let filter = format!("PID eq {pid}");
-    silent_command("tasklist")
-        .args(["/FI", &filter, "/NH"])
-        .output()
-        .map(|o| {
-            let out = String::from_utf8_lossy(&o.stdout);
-            out.contains(&pid.to_string())
-        })
-        .unwrap_or(false)
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        alive
+    }
 }
 
 #[cfg(not(windows))]

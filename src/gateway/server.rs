@@ -262,10 +262,10 @@ impl GatewayServer {
                     Err(anyhow::anyhow!("验证请求返回 HTTP {}", resp.status().as_u16()))
                 }
             }
-            "/api/ca/install" => self.env_mgr.install_ca(),
+            "/api/ca/install" => self.env_mgr.install_ca().await,
             "/api/ca/uninstall" => {
                 let _ = self.env_mgr.restore_all().await;
-                self.env_mgr.uninstall_ca()
+                self.env_mgr.uninstall_ca().await
             }
             "/api/env/recommended" => self.env_mgr.enable_recommended().await,
             "/api/env/restore" => self.env_mgr.restore_all().await,
@@ -303,7 +303,7 @@ impl GatewayServer {
                         );
                     }
                 };
-                self.env_mgr.set_autostart_enabled(enabled)
+                self.env_mgr.set_autostart_enabled(enabled).await
             }
             "/api/env/eco" => {
                 let eco_id = match body_json.get("id").and_then(|v| v.as_str()) {
