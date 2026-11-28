@@ -133,6 +133,24 @@ impl Scheduler {
         outcomes
     }
 
+    /// 手动写入单条探活结果（便于测试或外部探测注入）
+    pub async fn apply_probe_outcome(&self, outcome: &ProbeOutcome) {
+        let now = Instant::now();
+        let bias = {
+            let nodes = self.nodes.read().await;
+            nodes
+                .iter()
+                .find(|n| n.id == outcome.node_id)
+                .map(|n| n.priority_bias)
+                .unwrap_or(0)
+        };
+        let mut health = self.health.write().await;
+        let entry = health
+            .entry((outcome.node_id.clone(), outcome.capability))
+            .or_default();
+        entry.record_probe(outcome, bias, now);
+    }
+
     /// 报告某节点在运行期请求失败，立即触发冷却降级
     pub async fn report_failure(
         &self,

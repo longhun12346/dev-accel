@@ -1,0 +1,369 @@
+use bytes::Bytes;
+use dev_accel::core::model::{Capability, MirrorNode, ProbeOutcome};
+use dev_accel::core::probe::Prober;
+use dev_accel::core::scheduler::Scheduler;
+use dev_accel::gateway::server::GatewayServer;
+use http_body_util::Full;
+use hyper::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use std::net::TcpListener as StdTcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+
+fn pick_free_port() -> u16 {
+    StdTcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+async fn spawn_mock_http<F>(handler: F) -> (u16, tokio::task::JoinHandle<()>)
+where
+    F: Fn(Request<hyper::body::Incoming>) -> Response<Full<Bytes>> + Send + Sync + 'static,
+{
+    let port = pick_free_port();
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let handler = Arc::new(handler);
+
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let io = TokioIo::new(stream);
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req| {
+                    let h = Arc::clone(&h);
+                    async move { Ok::<_, std::convert::Infallible>(h(req)) }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    (port, task)
+}
+
+async fn wait_health(client: &reqwest::Client, port: u16) {
+    let url = format!("http://127.0.0.1:{port}/health");
+    for _ in 0..30 {
+        if client.get(&url).send().await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("gateway on port {port} did not become healthy");
+}
+
+/// E2E 1: GitHub 镜像容灾切换（节点 A 返回 429 -> 自动切节点 B 返回 200 & 节点 A 进入冷却）
+/// + Range 206 断点续传透传验证
+#[tokio::test]
+async fn e2e_github_failover_cooldown_and_range_streaming() {
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+
+    // Mock 节点 A：始终返回 429 限流
+    let hits_a_c = Arc::clone(&hits_a);
+    let (port_a, task_a) = spawn_mock_http(move |_req| {
+        hits_a_c.fetch_add(1, Ordering::SeqCst);
+        Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .body(Full::new(Bytes::from_static(b"rate limited")))
+            .unwrap()
+    })
+    .await;
+
+    // Mock 节点 B：支持 Range 206 与正常 200 下载
+    let hits_b_c = Arc::clone(&hits_b);
+    let (port_b, task_b) = spawn_mock_http(move |req| {
+        hits_b_c.fetch_add(1, Ordering::SeqCst);
+        if req.headers().contains_key(hyper::header::RANGE) {
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_RANGE, "bytes 0-9/100")
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .body(Full::new(Bytes::from_static(b"0123456789")))
+                .unwrap()
+        } else {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .body(Full::new(Bytes::from_static(b"full-release-binary-payload")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let nodes = vec![
+        MirrorNode::new(
+            "mock-a",
+            format!("http://127.0.0.1:{port_a}/"),
+            "grp-a",
+            [Capability::GithubRelease],
+        ),
+        MirrorNode::new(
+            "mock-b",
+            format!("http://127.0.0.1:{port_b}/"),
+            "grp-b",
+            [Capability::GithubRelease],
+        ),
+    ];
+    let prober = Prober::new(Duration::from_secs(3)).unwrap();
+    let scheduler = Arc::new(Scheduler::new(nodes, prober));
+
+    // 注入探活评分：mock-a 延迟更低（100ms）排第一，mock-b 排第二（200ms）
+    scheduler
+        .apply_probe_outcome(&ProbeOutcome {
+            node_id: "mock-a".into(),
+            capability: Capability::GithubRelease,
+            ok: true,
+            latency_ms: 100,
+            throughput_bps: Some(500_000),
+            status_code: Some(200),
+            reason: None,
+        })
+        .await;
+    scheduler
+        .apply_probe_outcome(&ProbeOutcome {
+            node_id: "mock-b".into(),
+            capability: Capability::GithubRelease,
+            ok: true,
+            latency_ms: 200,
+            throughput_bps: Some(400_000),
+            status_code: Some(200),
+            reason: None,
+        })
+        .await;
+
+    let gw_port = pick_free_port();
+    let server = Arc::new(GatewayServer::new(Arc::clone(&scheduler), gw_port).unwrap());
+    let gw_task = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move {
+            let _ = s.run().await;
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    wait_health(&client, gw_port).await;
+
+    // 1. 发起普通 Release 下载：应先打 mock-a (429) -> 自动容灾切到 mock-b (200)
+    let target = "https://github.com/cli/cli/releases/download/v2.40.0/gh.zip";
+    let resp = client
+        .get(format!("http://127.0.0.1:{gw_port}/gh/{target}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "full-release-binary-payload");
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+    // 2. 再次发起带 Range 请求：mock-a 已进入冷却，应直接命中 mock-b 且透传 206
+    let resp2 = client
+        .get(format!("http://127.0.0.1:{gw_port}/gh/{target}"))
+        .header("Range", "bytes=0-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), 206);
+    assert_eq!(
+        resp2.headers().get("content-range").unwrap().to_str().unwrap(),
+        "bytes 0-9/100"
+    );
+    assert_eq!(resp2.text().await.unwrap(), "0123456789");
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1, "mock-a should remain in cooldown");
+    assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+
+    gw_task.abort();
+    task_a.abort();
+    task_b.abort();
+}
+
+/// E2E 2: Docker Registry v2 完整协议链路（401 -> 换取 Bearer Token -> Blob 302 跳转对象存储时必须剥离 Authorization）
+#[tokio::test]
+async fn e2e_docker_registry_token_and_blob_redirect_strip_auth() {
+    // Mock 对象存储（OSS/S3）：如果携带 Authorization 头则直接返回 403！
+    let (oss_port, oss_task) = spawn_mock_http(move |req| {
+        if req.headers().contains_key(AUTHORIZATION) {
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Full::new(Bytes::from_static(b"Authorization header forbidden on presigned URL")))
+                .unwrap();
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(Full::new(Bytes::from_static(b"docker-layer-blob-bytes")))
+            .unwrap()
+    })
+    .await;
+
+    // Mock Token 认证服务
+    let (auth_port, auth_task) = spawn_mock_http(move |_req| {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"token":"mock-bearer-tok","expires_in":300}"#,
+            )))
+            .unwrap()
+    })
+    .await;
+
+    // Mock Docker Mirror 上游：无 Token 返回 401，带正确 Token 返回 302 指向 Mock OSS
+    let (reg_port, reg_task) = spawn_mock_http(move |req| {
+        let auth = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if auth != Some("Bearer mock-bearer-tok") {
+            return Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(
+                    WWW_AUTHENTICATE,
+                    format!(
+                        "Bearer realm=\"http://127.0.0.1:{auth_port}/token\",service=\"mock-reg\""
+                    ),
+                )
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+        }
+        Response::builder()
+            .status(StatusCode::FOUND)
+            .header(LOCATION, format!("http://127.0.0.1:{oss_port}/blob/sha256:123"))
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    })
+    .await;
+
+    let nodes = vec![MirrorNode::new(
+        "mock-docker",
+        format!("http://127.0.0.1:{reg_port}"),
+        "grp-docker",
+        [Capability::DockerRegistry],
+    )];
+    let prober = Prober::new(Duration::from_secs(3)).unwrap();
+    let scheduler = Arc::new(Scheduler::new(nodes, prober));
+    scheduler
+        .apply_probe_outcome(&ProbeOutcome {
+            node_id: "mock-docker".into(),
+            capability: Capability::DockerRegistry,
+            ok: true,
+            latency_ms: 50,
+            throughput_bps: None,
+            status_code: Some(200),
+            reason: None,
+        })
+        .await;
+
+    let gw_port = pick_free_port();
+    let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
+    let gw_task = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move {
+            let _ = s.run().await;
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    wait_health(&client, gw_port).await;
+
+    let resp = client
+        .get(format!(
+            "http://127.0.0.1:{gw_port}/v2/library/hello-world/blobs/sha256:123"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "docker-layer-blob-bytes");
+
+    gw_task.abort();
+    reg_task.abort();
+    auth_task.abort();
+    oss_task.abort();
+}
+
+/// E2E 3: 安全红线验证——携带敏感凭证或 git-receive-pack(push) 绝不发往公共加速站
+#[tokio::test]
+async fn e2e_sensitive_auth_never_leaks_to_public_mirror() {
+    let mirror_hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&mirror_hits);
+    let (mirror_port, mirror_task) = spawn_mock_http(move |_req| {
+        hits_c.fetch_add(1, Ordering::SeqCst);
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(b"SHOULD_NOT_BE_CALLED")))
+            .unwrap()
+    })
+    .await;
+
+    let nodes = vec![MirrorNode::new(
+        "mock-gh",
+        format!("http://127.0.0.1:{mirror_port}/"),
+        "grp-gh",
+        [Capability::GithubRelease, Capability::GitClone],
+    )];
+    let prober = Prober::new(Duration::from_secs(3)).unwrap();
+    let scheduler = Arc::new(Scheduler::new(nodes, prober));
+    for cap in [Capability::GithubRelease, Capability::GitClone] {
+        scheduler
+            .apply_probe_outcome(&ProbeOutcome {
+                node_id: "mock-gh".into(),
+                capability: cap,
+                ok: true,
+                latency_ms: 50,
+                throughput_bps: None,
+                status_code: Some(200),
+                reason: None,
+            })
+            .await;
+    }
+
+    let gw_port = pick_free_port();
+    let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
+    let gw_task = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move {
+            let _ = s.run().await;
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    wait_health(&client, gw_port).await;
+
+    // 携带 Authorization 请求私有资源（直连可能失败或 401/404，但绝不能命中 mock-gh）
+    let _ = client
+        .get(format!(
+            "http://127.0.0.1:{gw_port}/gh/https://github.com/org/private/releases/download/v1/secret.zip"
+        ))
+        .header("Authorization", "Bearer ghp_secret_token")
+        .send()
+        .await;
+
+    assert_eq!(
+        mirror_hits.load(Ordering::SeqCst),
+        0,
+        "public mirror MUST NOT receive requests with Authorization header"
+    );
+
+    gw_task.abort();
+    mirror_task.abort();
+}
