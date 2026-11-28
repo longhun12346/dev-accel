@@ -30,11 +30,16 @@ pub struct CapabilityStatusView {
     pub nodes: Vec<NodeStatusView>,
 }
 
+/// 直连优先阈值：当本机直连 GitHub 延迟 <= 450ms 时自动优先直连，避免不必要的中转
+const DIRECT_PREFERRED_THRESHOLD_MS: u64 = 450;
+
 /// 统一测速与容灾调度内核
 pub struct Scheduler {
     nodes: RwLock<Vec<MirrorNode>>,
     /// (node_id, capability) -> NodeHealth
     health: RwLock<HashMap<(String, Capability), NodeHealth>>,
+    /// 最近一次直连 GitHub 实测延迟（None 表示不可达或未测）
+    direct_github_ms: RwLock<Option<u64>>,
     prober: Arc<Prober>,
 }
 
@@ -43,7 +48,39 @@ impl Scheduler {
         Self {
             nodes: RwLock::new(nodes),
             health: RwLock::new(HashMap::new()),
+            direct_github_ms: RwLock::new(None),
             prober: Arc::new(prober),
+        }
+    }
+
+    /// 探测本机直连 GitHub 延迟并更新状态
+    pub async fn probe_direct_github(&self) -> Option<u64> {
+        let ms = self.prober.probe_direct_github_ms().await;
+        *self.direct_github_ms.write().await = ms;
+        ms
+    }
+
+    pub async fn direct_github_ms(&self) -> Option<u64> {
+        *self.direct_github_ms.read().await
+    }
+
+    /// 直连速度达标时返回 true（自动放行直连）
+    pub async fn should_prefer_direct_github(&self) -> bool {
+        self.direct_github_ms()
+            .await
+            .is_some_and(|ms| ms <= DIRECT_PREFERRED_THRESHOLD_MS)
+    }
+
+    /// 并发探测全部能力及直连基准
+    pub async fn probe_all(&self, concurrency: usize) {
+        let _ = self.probe_direct_github().await;
+        for cap in [
+            Capability::GithubRelease,
+            Capability::GithubRaw,
+            Capability::GitClone,
+            Capability::DockerRegistry,
+        ] {
+            let _ = self.probe_capability(cap, concurrency).await;
         }
     }
 

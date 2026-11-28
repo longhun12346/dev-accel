@@ -44,6 +44,21 @@ impl Prober {
         }
     }
 
+    /// 探测本机直连 GitHub 的延迟（毫秒）；超时或失败返回 None
+    pub async fn probe_direct_github_ms(&self) -> Option<u64> {
+        let t0 = Instant::now();
+        let resp = self.client.get(PROBE_RAW_URL).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let text = resp.text().await.ok()?;
+        if text.trim() == "Hello World!" {
+            Some(t0.elapsed().as_millis() as u64)
+        } else {
+            None
+        }
+    }
+
     /// 探活 GitHub Release：不仅校验 200，还校验内容关键字防止假阳性静态页
     async fn probe_github_release(&self, node: &MirrorNode) -> ProbeOutcome {
         let url = node.build_github_url(PROBE_RELEASE_URL);

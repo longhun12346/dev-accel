@@ -1,4 +1,3 @@
-use crate::core::model::Capability;
 use crate::core::scheduler::Scheduler;
 use crate::env::ca::LocalCaBundle;
 use crate::env::manager::EnvManager;
@@ -153,10 +152,14 @@ impl GatewayServer {
             let caps = self.scheduler.status_snapshot().await;
             let env = self.env_mgr.status().await;
             let traffic = self.traffic.recent(60).await;
+            let direct_github_ms = self.scheduler.direct_github_ms().await;
+            let direct_preferred = self.scheduler.should_prefer_direct_github().await;
             let payload = serde_json::json!({
                 "capabilities": caps,
                 "env": env,
-                "traffic": traffic
+                "traffic": traffic,
+                "direct_github_ms": direct_github_ms,
+                "direct_preferred": direct_preferred
             });
             return Response::builder()
                 .status(StatusCode::OK)
@@ -232,14 +235,7 @@ impl GatewayServer {
 
         let result: anyhow::Result<()> = match path.as_str() {
             "/api/probe" => {
-                for cap in [
-                    Capability::GithubRelease,
-                    Capability::GithubRaw,
-                    Capability::GitClone,
-                    Capability::DockerRegistry,
-                ] {
-                    let _ = self.scheduler.probe_capability(cap, 8).await;
-                }
+                self.scheduler.probe_all(8).await;
                 Ok(())
             }
             "/api/ca/install" => self.env_mgr.install_ca(),
@@ -391,6 +387,22 @@ impl GatewayServer {
                 resp
             }
             RouteDecision::Accelerate(cap) => {
+                // 直连优先策略：当本机直连 GitHub 达标时自动放行直连，避免不必要的中转
+                if self.scheduler.should_prefer_direct_github().await {
+                    let resp = self.forward_raw(method, target_url, headers, body_bytes).await;
+                    self.traffic
+                        .push(
+                            method.as_str(),
+                            target_url,
+                            "DIRECT",
+                            false,
+                            resp.status().as_u16(),
+                            "direct-fast-enough",
+                        )
+                        .await;
+                    return resp;
+                }
+
                 let candidates = self.scheduler.select_candidates(cap, 3).await;
                 for ranked in candidates {
                     let mirror_url = ranked.node.build_github_url(target_url);

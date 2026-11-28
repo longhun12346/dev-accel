@@ -116,6 +116,17 @@ async fn run_serve(port: u16, no_tray: bool) -> Result<()> {
     let scheduler = Arc::new(Scheduler::new(default_nodes(), prober));
 
     println!("正在执行启动期并发探活...");
+    match scheduler.probe_direct_github().await {
+        Some(ms) if scheduler.should_prefer_direct_github().await => {
+            println!("  [DIRECT] github-direct    -> {ms}ms（直连达标，自动直连优先）");
+        }
+        Some(ms) => {
+            println!("  [DIRECT] github-direct    -> {ms}ms（偏慢，启用加速节点）");
+        }
+        None => {
+            println!("  [DIRECT] github-direct    -> 不可达/超时（启用加速节点）");
+        }
+    }
     for cap in [
         Capability::GithubRelease,
         Capability::GithubRaw,
@@ -135,6 +146,17 @@ async fn run_serve(port: u16, no_tray: bool) -> Result<()> {
             println!("  [WARN]  {:<16} -> 暂无可用镜像节点，将回退直连", cap.as_str());
         }
     }
+
+    // 常驻期低频后台定时探活（每 20 分钟自动重测一次，应对网络切换与节点老化）
+    let bg_scheduler = Arc::clone(&scheduler);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(20 * 60));
+        interval.tick().await; // 跳过启动期首次立即触发
+        loop {
+            interval.tick().await;
+            bg_scheduler.probe_all(8).await;
+        }
+    });
 
     let server = Arc::new(GatewayServer::new(scheduler, port)?);
     let token = server.api_token().to_string();
