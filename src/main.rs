@@ -8,7 +8,9 @@ use dev_accel::core::{
     probe::Prober,
     scheduler::Scheduler,
 };
-use dev_accel::env::config::load_merged_nodes;
+use dev_accel::env::config::{
+    default_config_path, fetch_remote_mirrors, load_merged_nodes, UserConfig,
+};
 use dev_accel::env::doctor::run_doctor;
 use dev_accel::env::runtime::{default_runtime_path, open_in_browser, RuntimeInfo};
 use dev_accel::env::state::EnvStateSnapshot;
@@ -155,10 +157,27 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
     // 4. 自动按上次保存的偏好恢复开启加速项（已装根证书时）
     server.env_manager().apply_saved_preferences().await;
 
-    // 5. 后台异步执行首轮全生态测速 + 每 20 分钟低频定时重测（完全不阻塞启动与打开面板）
+    // 5. 后台异步执行首轮全生态测速 + 可选远程清单自举刷新 + 每 20 分钟低频定时重测
     let bg_scheduler = Arc::clone(&scheduler);
     tokio::spawn(async move {
         bg_scheduler.probe_all(8).await;
+
+        // 若用户配置了远程 mirrors.json 清单地址，通过自身可用加速源尝试自举拉取并热更新
+        let cfg = UserConfig::load_or_default(&default_config_path());
+        if let Some(remote_url) = cfg.remote_mirrors_url.filter(|s| !s.trim().is_empty()) {
+            let fallbacks: Vec<String> = bg_scheduler
+                .select_candidates(Capability::GithubRaw, 3)
+                .await
+                .into_iter()
+                .map(|r| r.node.base_url)
+                .collect();
+            if fetch_remote_mirrors(&remote_url, &fallbacks).await.is_ok() {
+                let merged = load_merged_nodes(default_nodes());
+                bg_scheduler.replace_nodes(merged).await;
+                bg_scheduler.probe_all(8).await;
+            }
+        }
+
         let mut interval = tokio::time::interval(Duration::from_secs(20 * 60));
         interval.tick().await;
         loop {

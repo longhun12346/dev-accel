@@ -97,6 +97,11 @@ impl Scheduler {
         );
     }
 
+    /// 替换运行期候选池节点（用于远程清单刷新后热更新）
+    pub async fn replace_nodes(&self, new_nodes: Vec<MirrorNode>) {
+        *self.nodes.write().await = new_nodes;
+    }
+
     /// 并发探测指定能力下的所有候选节点
     pub async fn probe_capability(&self, cap: Capability, concurrency: usize) -> Vec<ProbeOutcome> {
         let targets: Vec<MirrorNode> = {

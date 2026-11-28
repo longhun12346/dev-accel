@@ -1,0 +1,100 @@
+[
+  {
+    "id": "gh-proxy.com",
+    "base_url": "https://gh-proxy.com/",
+    "group": "gh-proxy",
+    "capabilities": ["github-release", "github-raw", "git-clone"],
+    "priority_bias": 5
+  },
+  {
+    "id": "edgeone.gh-proxy.com",
+    "base_url": "https://edgeone.gh-proxy.com/",
+    "group": "gh-proxy",
+    "capabilities": ["github-release", "github-raw", "git-clone"],
+    "priority_bias": 0
+  },
+  {
+    "id": "cdn.gh-proxy.com",
+    "base_url": "https://cdn.gh-proxy.com/",
+    "group": "gh-proxy",
+    "capabilities": ["github-release", "github-raw"],
+    "priority_bias": 0
+  },
+  {
+    "id": "hk.gh-proxy.com",
+    "base_url": "https://hk.gh-proxy.com/",
+    "group": "gh-proxy",
+    "capabilities": ["github-release", "github-raw"],
+    "priority_bias": 0
+  },
+  {
+    "id": "gh.dpik.top",
+    "base_url": "https://gh.dpik.top/",
+    "group": "dpik",
+    "capabilities": ["github-release", "github-raw", "git-clone"],
+    "priority_bias": 0
+  },
+  {
+    "id": "ghfile.geekertao.top",
+    "base_url": "https://ghfile.geekertao.top/",
+    "group": "geekertao",
+    "capabilities": ["github-release", "github-raw", "git-clone"],
+    "priority_bias": 0
+  },
+  {
+    "id": "gh.chjina.com",
+    "base_url": "https://gh.chjina.com/",
+    "group": "chjina",
+    "capabilities": ["github-release", "github-raw", "git-clone"],
+    "priority_bias": 0
+  },
+  {
+    "id": "ghfast.top",
+    "base_url": "https://ghfast.top/",
+    "group": "ghfast",
+    "capabilities": ["github-release", "github-raw", "git-clone"],
+    "priority_bias": 0
+  },
+  {
+    "id": "gh.nxnow.top",
+    "base_url": "https://gh.nxnow.top/",
+    "group": "nxnow",
+    "capabilities": ["github-release", "github-raw"],
+    "priority_bias": 0
+  },
+  {
+    "id": "docker.1ms.run",
+    "base_url": "https://docker.1ms.run",
+    "group": "1ms",
+    "capabilities": ["docker-registry"],
+    "priority_bias": 0
+  },
+  {
+    "id": "docker.1panel.live",
+    "base_url": "https://docker.1panel.live",
+    "group": "1panel",
+    "capabilities": ["docker-registry"],
+    "priority_bias": 0
+  },
+  {
+    "id": "docker.m.daocloud.io",
+    "base_url": "https://docker.m.daocloud.io",
+    "group": "daocloud",
+    "capabilities": ["docker-registry"],
+    "priority_bias": 0
+  },
+  {
+    "id": "docker.xuanyuan.me",
+    "base_url": "https://docker.xuanyuan.me",
+    "group": "xuanyuan",
+    "capabilities": ["docker-registry"],
+    "priority_bias": 0
+  },
+  {
+    "id": "dockerproxy.net",
+    "base_url": "https://dockerproxy.net",
+    "group": "dockerproxy",
+    "capabilities": ["docker-registry"],
+    "priority_bias": 0
+  }
+]

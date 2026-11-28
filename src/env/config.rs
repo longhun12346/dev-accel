@@ -17,6 +17,9 @@ pub struct UserConfig {
     pub git_accel: bool,
     #[serde(default)]
     pub enabled_ecosystems: HashSet<String>,
+    /// 可选的远程候选池 JSON 地址（支持自举通过可用 GitHub 加速源拉取）
+    #[serde(default)]
+    pub remote_mirrors_url: Option<String>,
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -25,6 +28,10 @@ pub fn default_config_path() -> PathBuf {
 
 pub fn default_mirrors_path() -> PathBuf {
     default_app_data_dir().join("mirrors.json")
+}
+
+pub fn default_remote_cache_path() -> PathBuf {
+    default_app_data_dir().join("remote-mirrors.json")
 }
 
 impl UserConfig {
@@ -47,26 +54,74 @@ impl UserConfig {
     }
 }
 
-/// 加载内置节点并与用户自定义 `%LOCALAPPDATA%\dev-accel\mirrors.json` 合并去重
+/// 按优先级合并三层候选池：用户自定义 `mirrors.json` > 远程缓存 `remote-mirrors.json` > 内置兜底
 pub fn load_merged_nodes(builtins: Vec<MirrorNode>) -> Vec<MirrorNode> {
-    let custom_path = default_mirrors_path();
-    if !custom_path.exists() {
-        return builtins;
-    }
-    let custom: Vec<MirrorNode> = std::fs::read_to_string(&custom_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let custom: Vec<MirrorNode> = load_nodes_file(&default_mirrors_path());
+    let cached: Vec<MirrorNode> = load_nodes_file(&default_remote_cache_path());
 
     let mut seen = HashSet::new();
-    let mut merged = Vec::with_capacity(custom.len() + builtins.len());
-    // 用户自定义节点优先（同名覆盖内置节点）
-    for node in custom.into_iter().chain(builtins) {
+    let mut merged = Vec::with_capacity(custom.len() + cached.len() + builtins.len());
+    for node in custom.into_iter().chain(cached).chain(builtins) {
         if seen.insert(node.id.clone()) {
             merged.push(node);
         }
     }
     merged
+}
+
+fn load_nodes_file(path: &Path) -> Vec<MirrorNode> {
+    if !path.exists() {
+        return Vec::new();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// 从远程 URL 拉取最新 `mirrors.json`（直连失败时自动通过 `fallback_prefixes` 自举拉取）
+/// 校验通过后写入 `remote-mirrors.json` 缓存并返回最新节点列表。
+pub async fn fetch_remote_mirrors(
+    remote_url: &str,
+    fallback_prefixes: &[String],
+) -> Result<Vec<MirrorNode>> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(4))
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("dev-accel/0.1")
+        .build()?;
+
+    let mut urls = vec![remote_url.to_string()];
+    if remote_url.starts_with("https://raw.githubusercontent.com/")
+        || remote_url.starts_with("https://github.com/")
+    {
+        for prefix in fallback_prefixes {
+            let p = prefix.trim_end_matches('/');
+            urls.push(format!("{p}/{remote_url}"));
+        }
+    }
+
+    for url in urls {
+        if let Ok(resp) = client.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(nodes) = resp.json::<Vec<MirrorNode>>().await {
+                    if !nodes.is_empty() {
+                        let cache_path = default_remote_cache_path();
+                        if let Some(parent) = cache_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::write(
+                            &cache_path,
+                            serde_json::to_string_pretty(&nodes).unwrap_or_default(),
+                        );
+                        return Ok(nodes);
+                    }
+                }
+            }
+        }
+    }
+
+    anyhow::bail!("无法拉取远程候选池清单: {remote_url}")
 }
 
 /// 检测是否已开启 Windows 开机自启
@@ -130,6 +185,7 @@ mod tests {
             github_accel: true,
             git_accel: true,
             enabled_ecosystems: HashSet::new(),
+            remote_mirrors_url: Some("https://example.com/mirrors.json".into()),
         };
         cfg.enabled_ecosystems.insert("npm".into());
         cfg.save_to(&tmp).unwrap();
