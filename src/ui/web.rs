@@ -186,6 +186,18 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
 
       <div class="card" style="margin-bottom:16px;">
         <div class="card-head">
+          <span class="card-title">开机静默自启 & 自定义节点</span>
+          <label class="switch">
+            <input id="sw-autostart" type="checkbox" onchange="toggleAutostart(this.checked)" />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="card-desc">开启后随 Windows 开机静默常驻托盘（不弹浏览器），并自动恢复上次勾选的加速项。如需追加自建或新发现的加速源，可编辑下方自定义节点文件。</div>
+        <div style="font-size:12px;color:var(--muted);">自定义节点文件：<code id="diag-mirrors">-</code></div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px;">
+        <div class="card-head">
           <span class="card-title">系统接管体检状态（实时读取本机真实配置）</span>
         </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;font-size:12px;color:var(--muted);">
@@ -379,6 +391,17 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       }
     }
 
+    async function toggleAutostart(enabled) {
+      try {
+        await apiPost('/api/env/autostart', { enabled });
+        toast(enabled ? '已开启 Windows 开机静默自启' : '已取消开机自启');
+        await loadStatus();
+      } catch (e) {
+        toast('设置失败: ' + e.message);
+        await loadStatus();
+      }
+    }
+
     async function toggleGit(enabled) {
       try {
         await apiPost('/api/env/git', { enabled });
@@ -500,6 +523,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       document.getElementById('banner-proxy').classList.toggle('hidden', !env.global_proxy_enabled);
       document.getElementById('sw-github').checked = !!env.github_accel_enabled;
       document.getElementById('sw-git').checked = !!env.git_accel_enabled;
+      document.getElementById('sw-autostart').checked = !!env.autostart_enabled;
 
       const caBadge = document.getElementById('ca-badge');
       caBadge.textContent = env.ca_installed ? '根证书已信任' : '未安装根证书';
@@ -509,6 +533,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       document.getElementById('diag-pac').textContent = env.pac_url || '-';
       document.getElementById('diag-git').textContent = env.git_proxy || '-';
       document.getElementById('diag-log').textContent = env.log_path || '-';
+      document.getElementById('diag-mirrors').textContent = env.mirrors_path || '-';
 
       document.getElementById('meta-github').textContent = bestText('github-release');
       document.getElementById('meta-git').textContent = bestText('git-clone');

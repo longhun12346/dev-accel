@@ -1,4 +1,7 @@
 use crate::env::ca::LocalCaBundle;
+use crate::env::config::{
+    default_config_path, default_mirrors_path, is_autostart_enabled, set_autostart, UserConfig,
+};
 use crate::env::git::{apply_git_github_proxy, get_global_git_config, restore_git_github_proxy};
 use crate::env::runtime::default_app_data_dir;
 use crate::env::state::{EnvStateSnapshot, TakeoverEntry};
@@ -24,6 +27,7 @@ use tokio::sync::Mutex;
 #[derive(Debug, Clone, Serialize)]
 pub struct EnvStatusView {
     pub ca_installed: bool,
+    pub autostart_enabled: bool,
     pub global_proxy_enabled: bool,
     pub github_accel_enabled: bool,
     pub git_accel_enabled: bool,
@@ -32,7 +36,8 @@ pub struct EnvStatusView {
     pub pac_url: String,
     pub git_proxy: String,
     pub log_path: String,
-    /// 各包管理器/工具生态开关状态（npm / pypi / cargo / go / hf / rustup）
+    pub mirrors_path: String,
+    /// 各包管理器/工具生态开关状态（npm / pypi / go / hf / rustup）
     pub eco_enabled: HashMap<String, bool>,
 }
 
@@ -112,6 +117,7 @@ impl EnvManager {
 
         EnvStatusView {
             ca_installed: is_user_root_ca_installed(),
+            autostart_enabled: is_autostart_enabled(),
             global_proxy_enabled: is_global_proxy_enabled(),
             github_accel_enabled,
             git_accel_enabled,
@@ -120,8 +126,33 @@ impl EnvManager {
             pac_url,
             git_proxy,
             log_path: default_log_path().display().to_string(),
+            mirrors_path: default_mirrors_path().display().to_string(),
             eco_enabled,
         }
+    }
+
+    pub fn set_autostart_enabled(&self, enabled: bool) -> Result<()> {
+        set_autostart(enabled)
+    }
+
+    /// 启动时自动按上次保存的 `config.json` 偏好恢复开启对应加速项（不重复弹错）
+    pub async fn apply_saved_preferences(&self) {
+        let cfg = UserConfig::load_or_default(&default_config_path());
+        if is_user_root_ca_installed() {
+            if cfg.github_accel {
+                let _ = self.set_github_accel(true).await;
+            }
+            if cfg.git_accel {
+                let _ = self.set_git_accel(true).await;
+            }
+        }
+    }
+
+    fn update_user_config<F: FnOnce(&mut UserConfig)>(&self, f: F) {
+        let path = default_config_path();
+        let mut cfg = UserConfig::load_or_default(&path);
+        f(&mut cfg);
+        let _ = cfg.save_to(&path);
     }
 
     pub fn install_ca(&self) -> Result<()> {
@@ -172,7 +203,9 @@ impl EnvManager {
             snap.entries = remaining;
         }
 
-        self.persist_locked(&snap)
+        self.persist_locked(&snap)?;
+        self.update_user_config(|c| c.github_accel = enabled);
+        Ok(())
     }
 
     /// 开关 Git Clone 加速（联动 `http.https://github.com.proxy`）
@@ -204,7 +237,9 @@ impl EnvManager {
             snap.entries = remaining;
         }
 
-        self.persist_locked(&snap)
+        self.persist_locked(&snap)?;
+        self.update_user_config(|c| c.git_accel = enabled);
+        Ok(())
     }
 
     /// 一键开启推荐加速（安装受限根证书 + 开启 GitHub/winget + 开启 Git Clone）
@@ -291,7 +326,15 @@ impl EnvManager {
             snap.entries = remaining;
         }
 
-        self.persist_locked(&snap)
+        self.persist_locked(&snap)?;
+        self.update_user_config(|c| {
+            if enabled {
+                c.enabled_ecosystems.insert(eco_id.to_string());
+            } else {
+                c.enabled_ecosystems.remove(eco_id);
+            }
+        });
+        Ok(())
     }
 
     /// 安全还原所有由本程序接管的外部配置并清理 `state.json`

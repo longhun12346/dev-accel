@@ -293,6 +293,18 @@ impl GatewayServer {
                 };
                 self.env_mgr.set_git_accel(enabled).await
             }
+            "/api/env/autostart" => {
+                let enabled = match body_json.get("enabled").and_then(|v| v.as_bool()) {
+                    Some(b) => b,
+                    None => {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({"error": "missing boolean field 'enabled'"}),
+                        );
+                    }
+                };
+                self.env_mgr.set_autostart_enabled(enabled)
+            }
             "/api/env/eco" => {
                 let eco_id = match body_json.get("id").and_then(|v| v.as_str()) {
                     Some(s) => s,

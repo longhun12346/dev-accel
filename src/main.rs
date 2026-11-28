@@ -8,6 +8,7 @@ use dev_accel::core::{
     probe::Prober,
     scheduler::Scheduler,
 };
+use dev_accel::env::config::load_merged_nodes;
 use dev_accel::env::doctor::run_doctor;
 use dev_accel::env::runtime::{default_runtime_path, open_in_browser, RuntimeInfo};
 use dev_accel::env::state::EnvStateSnapshot;
@@ -45,6 +46,9 @@ enum Commands {
         /// 禁用 Windows 系统托盘图标（适合纯命令行/自动化测试）
         #[arg(long)]
         no_tray: bool,
+        /// 静默常驻托盘启动，不自动打开浏览器（用于开机自启）
+        #[arg(long)]
+        silent: bool,
     },
     /// 运行本机环境体检（检查 Git / Docker / 遗留接管状态）
     Doctor,
@@ -80,7 +84,11 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Commands::Probe { cap }) => run_probe(&cap).await?,
-        Some(Commands::Serve { port, no_tray }) => run_serve(port, no_tray).await?,
+        Some(Commands::Serve {
+            port,
+            no_tray,
+            silent,
+        }) => run_serve(port, no_tray, silent).await?,
         Some(Commands::Doctor) => run_doctor()?,
         Some(Commands::Restore) => {
             let path = default_state_path();
@@ -99,13 +107,13 @@ async fn main() -> Result<()> {
         }
         None => {
             // 无参数双击运行：直接启动常驻本地网关与系统托盘
-            run_serve(18080, false).await?;
+            run_serve(18080, false, false).await?;
         }
     }
     Ok(())
 }
 
-async fn run_serve(port: u16, no_tray: bool) -> Result<()> {
+async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
     // 1. 单实例检测：若已有存活实例，直接唤起其 Web 面板并退出
     let runtime_path = default_runtime_path();
     if let Ok(Some(rt)) = RuntimeInfo::load_from(&runtime_path) {
@@ -127,7 +135,8 @@ async fn run_serve(port: u16, no_tray: bool) -> Result<()> {
     }
 
     let prober = Prober::new(Duration::from_secs(8))?;
-    let scheduler = Arc::new(Scheduler::new(default_nodes(), prober));
+    let nodes = load_merged_nodes(default_nodes());
+    let scheduler = Arc::new(Scheduler::new(nodes, prober));
 
     let server = Arc::new(GatewayServer::new(Arc::clone(&scheduler), port)?);
     let token = server.api_token().to_string();
@@ -143,7 +152,10 @@ async fn run_serve(port: u16, no_tray: bool) -> Result<()> {
     .save_to(&runtime_path);
     let _ = spawn_watchdog(pid, &state_path);
 
-    // 4. 后台异步执行首轮全生态测速 + 每 20 分钟低频定时重测（完全不阻塞启动与打开面板）
+    // 4. 自动按上次保存的偏好恢复开启加速项（已装根证书时）
+    server.env_manager().apply_saved_preferences().await;
+
+    // 5. 后台异步执行首轮全生态测速 + 每 20 分钟低频定时重测（完全不阻塞启动与打开面板）
     let bg_scheduler = Arc::clone(&scheduler);
     tokio::spawn(async move {
         bg_scheduler.probe_all(8).await;
@@ -157,12 +169,14 @@ async fn run_serve(port: u16, no_tray: bool) -> Result<()> {
 
     if !no_tray {
         spawn_tray_thread(ui_url.clone(), port, token.clone());
-        // 稍微等待 150ms 确保本地端口监听就绪后立即打开 Web 控制台
-        let url_to_open = ui_url.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            open_in_browser(&url_to_open);
-        });
+        if !silent {
+            // 稍微等待 150ms 确保本地端口监听就绪后立即打开 Web 控制台
+            let url_to_open = ui_url.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                open_in_browser(&url_to_open);
+            });
+        }
     }
 
     println!("\ndev-accel 本地网关已启动: http://127.0.0.1:{port}");
