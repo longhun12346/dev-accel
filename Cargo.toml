@@ -2,7 +2,10 @@
 name = "dev-accel"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "面向 Windows 开发者的常驻型本地智能加速网关"
+keywords = ["windows", "github", "docker", "winget", "proxy"]
+categories = ["command-line-utilities", "development-tools", "network-programming"]
 
 [dependencies]
 anyhow = "1"

@@ -1,0 +1,22 @@
+# 安全政策 (Security Policy)
+
+`dev-accel` 涉及本地受限 CA 证书与代理转发，因此我们将**安全边界与透明度**视为最高优先级。
+
+## 核心安全设计
+
+1. **不做全局 MITM 代理**
+   - 动态 PAC 仅匹配 5 个公开 GitHub 资产域名（`github.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`codeload.github.com`、`release-assets.githubusercontent.com`），其他域名全部 `DIRECT`。
+   - 对非白名单域名的 HTTPS `CONNECT` 请求严格执行纯 TCP 透传，绝不解密流量。
+2. **密码学级别的白名单锁定（X.509 Name Constraints）**
+   - 本地两级 CA 的中间证书通过 `Name Constraints` 锁死在上述 5 个白名单域名，且 Root CA 私钥**不落盘**，从密码学层面杜绝越权签发其他网站证书。
+   - 仅安装到当前用户存储（`CurrentUser\Root`），无需管理员权限，且支持在 Web 控制台一键卸载。
+3. **敏感凭证与写操作强制直连**
+   - 任何携带 `Authorization`、`Cookie`、`X-GitHub-Token` 的请求，以及 `git-receive-pack`（`git push`）写操作，均**强制直连**，绝不经过第三方公共加速站。
+4. **本地控制 API 防 CSRF**
+   - 网关默认仅监听 `127.0.0.1`，所有状态变更类 `POST /api/*` 接口均强制校验启动时生成的 128-bit 随机 `X-Dev-Accel-Token`。
+5. **三层可逆回滚**
+   - 仅当系统当前配置值仍等于本程序写入值时才执行还原，绝不覆盖用户在运行期手工修改的代理配置。
+
+## 报告安全漏洞
+
+如果你发现了任何安全隐患（例如凭证泄露路径、白名单绕过、本地提权或 CSRF 绕过），请**不要**直接在公开 Issue 中披露利用细节，请通过 GitHub Security Advisory（Private Vulnerability Reporting）联系维护者。我们将在 48 小时内响应并尽快发布修复版本。

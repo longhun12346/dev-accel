@@ -1,6 +1,10 @@
 # dev-accel
 
-面向 Windows 开发者的常驻型本地智能加速网关。
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows)](https://github.com)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)](Cargo.toml)
+
+面向 Windows 开发者的常驻型本地智能加速网关。单文件 ~4.1 MB，双击无黑框常驻托盘，零外部依赖。
 
 ## 项目定位与目标
 
