@@ -114,7 +114,9 @@ impl GatewayServer {
             tokio::spawn(async move {
                 let svc = service_fn(move |req| {
                     let server = Arc::clone(&server);
-                    async move { Ok::<_, std::convert::Infallible>(server.dispatch(req).await) }
+                    Box::pin(async move {
+                        Ok::<_, std::convert::Infallible>(server.dispatch(req).await)
+                    })
                 });
                 if let Err(err) = http1::Builder::new()
                     .preserve_header_case(true)
@@ -149,23 +151,7 @@ impl GatewayServer {
         }
 
         if path == "/api/status" && method == Method::GET {
-            let caps = self.scheduler.status_snapshot().await;
-            let env = self.env_mgr.status().await;
-            let traffic = self.traffic.recent(60).await;
-            let direct_github_ms = self.scheduler.direct_github_ms().await;
-            let direct_preferred = self.scheduler.should_prefer_direct_github().await;
-            let payload = serde_json::json!({
-                "capabilities": caps,
-                "env": env,
-                "traffic": traffic,
-                "direct_github_ms": direct_github_ms,
-                "direct_preferred": direct_preferred
-            });
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "application/json; charset=utf-8")
-                .body(full_body(Bytes::from(payload.to_string())))
-                .unwrap();
+            return self.handle_status_api().await;
         }
 
         if path.starts_with("/api/") && method == Method::POST {
@@ -211,6 +197,24 @@ impl GatewayServer {
                 b"dev-accel gateway: use /ui, /pac, /health, /v2/... or /gh/https://github.com/...",
             )))
             .unwrap()
+    }
+
+    async fn handle_status_api(&self) -> Response<GatewayBody> {
+        let caps = self.scheduler.status_snapshot().await;
+        let ecosystems = self.scheduler.ecosystem_snapshot().await;
+        let env = self.env_mgr.status().await;
+        let traffic = self.traffic.recent(60).await;
+        let direct_github_ms = self.scheduler.direct_github_ms().await;
+        let direct_preferred = self.scheduler.should_prefer_direct_github().await;
+        let payload = serde_json::json!({
+            "capabilities": caps,
+            "ecosystems": ecosystems,
+            "env": env,
+            "traffic": traffic,
+            "direct_github_ms": direct_github_ms,
+            "direct_preferred": direct_preferred
+        });
+        json_response(StatusCode::OK, payload)
     }
 
     async fn handle_control_api(&self, req: Request<hyper::body::Incoming>) -> Response<GatewayBody> {

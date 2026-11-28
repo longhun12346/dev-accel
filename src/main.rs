@@ -150,6 +150,12 @@ async fn run_serve(port: u16, no_tray: bool) -> Result<()> {
         }
     }
 
+    // 启动后在后台异步探测 npm / PyPI / Cargo / Go / HF / Rustup 镜像源，不阻塞网关启动
+    let eco_scheduler = Arc::clone(&scheduler);
+    tokio::spawn(async move {
+        let _ = eco_scheduler.probe_ecosystems().await;
+    });
+
     // 常驻期低频后台定时探活（每 20 分钟自动重测一次，应对网络切换与节点老化）
     let bg_scheduler = Arc::clone(&scheduler);
     tokio::spawn(async move {

@@ -1,3 +1,4 @@
+use crate::core::ecosystem::{initial_ecosystem_list, probe_all_ecosystems, EcosystemStatus};
 use crate::core::model::{Capability, MirrorNode, NodeHealth, ProbeOutcome};
 use crate::core::probe::Prober;
 use futures_util::stream::{self, StreamExt};
@@ -40,6 +41,8 @@ pub struct Scheduler {
     health: RwLock<HashMap<(String, Capability), NodeHealth>>,
     /// 最近一次直连 GitHub 实测延迟（None 表示不可达或未测）
     direct_github_ms: RwLock<Option<u64>>,
+    /// 语言包管理器与工具生态镜像实测推荐（npm / PyPI / Cargo / Go / HF / Rustup）
+    ecosystems: RwLock<Vec<EcosystemStatus>>,
     prober: Arc<Prober>,
 }
 
@@ -49,8 +52,19 @@ impl Scheduler {
             nodes: RwLock::new(nodes),
             health: RwLock::new(HashMap::new()),
             direct_github_ms: RwLock::new(None),
+            ecosystems: RwLock::new(initial_ecosystem_list()),
             prober: Arc::new(prober),
         }
+    }
+
+    pub async fn probe_ecosystems(&self) -> Vec<EcosystemStatus> {
+        let res = probe_all_ecosystems().await;
+        *self.ecosystems.write().await = res.clone();
+        res
+    }
+
+    pub async fn ecosystem_snapshot(&self) -> Vec<EcosystemStatus> {
+        self.ecosystems.read().await.clone()
     }
 
     /// 探测本机直连 GitHub 延迟并更新状态
@@ -71,7 +85,7 @@ impl Scheduler {
             .is_some_and(|ms| ms <= DIRECT_PREFERRED_THRESHOLD_MS)
     }
 
-    /// 并发探测全部能力及直连基准
+    /// 并发探测全部能力、直连基准与包管理器镜像
     pub async fn probe_all(&self, concurrency: usize) {
         let _ = self.probe_direct_github().await;
         for cap in [
@@ -82,6 +96,7 @@ impl Scheduler {
         ] {
             let _ = self.probe_capability(cap, concurrency).await;
         }
+        let _ = self.probe_ecosystems().await;
     }
 
     /// 并发探测指定能力下的所有候选节点

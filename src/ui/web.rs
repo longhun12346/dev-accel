@@ -66,6 +66,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     <div class="nav">
       <button id="nav-overview" class="active" onclick="switchView('overview')">概览</button>
       <button id="nav-nodes" onclick="switchView('nodes')">节点测速</button>
+      <button id="nav-ecos" onclick="switchView('ecos')">包管理器镜像</button>
       <button id="nav-logs" onclick="switchView('logs')">日志与安全</button>
     </div>
   </div>
@@ -155,7 +156,16 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       </table>
     </div>
 
-    <!-- 视图 3：日志与安全 -->
+    <!-- 视图 3：包管理器镜像推荐（免 MITM，不自动改写用户配置） -->
+    <div id="view-ecos" class="hidden">
+      <div class="section-title">
+        <span>包管理器与工具生态镜像（本机实测推荐 · 一键复制命令）</span>
+        <button class="btn" onclick="triggerProbe()">重新测速</button>
+      </div>
+      <div class="grid3" id="eco-cards"></div>
+    </div>
+
+    <!-- 视图 4：日志与安全 -->
     <div id="view-logs" class="hidden">
       <div class="card" style="margin-bottom:16px;">
         <div class="card-head">
@@ -195,10 +205,48 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     }
 
     function switchView(name) {
-      ['overview', 'nodes', 'logs'].forEach(v => {
+      ['overview', 'nodes', 'ecos', 'logs'].forEach(v => {
         document.getElementById('view-' + v).classList.toggle('hidden', v !== name);
         document.getElementById('nav-' + v).classList.toggle('active', v === name);
       });
+    }
+
+    function copyText(txt, label) {
+      navigator.clipboard?.writeText(txt);
+      toast('已复制: ' + label);
+    }
+
+    function renderEcos() {
+      const el = document.getElementById('eco-cards');
+      const list = stateData?.ecosystems || [];
+      el.innerHTML = list.map((eco, idx) => {
+        const best = eco.best;
+        const rows = eco.mirrors.map(m =>
+          `<div style="display:flex;justify-content:space-between;font-size:12px;margin:4px 0;color:${m.ok ? '#cbd5e1' : '#64748b'};">
+            <span>${m.name}</span>
+            <span>${m.ok ? m.latency_ms + ' ms' : (m.latency_ms ? '不可用' : '测速中...')}</span>
+          </div>`
+        ).join('');
+        return `
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">${eco.title}</span>
+              <span class="badge ${best ? 'ok' : 'direct'}">${best ? best.name + ' ' + best.latency_ms + 'ms' : '测速中'}</span>
+            </div>
+            <div class="card-desc">${eco.note}</div>
+            <div style="margin-bottom:12px;">${rows}</div>
+            <button class="btn secondary" style="width:100%;" ${best ? '' : 'disabled'} onclick="copyEcoCmd(${idx})">
+              ${best ? '一键复制 ' + best.name + ' 换源命令' : '等待测速完成'}
+            </button>
+          </div>`;
+      }).join('');
+    }
+
+    function copyEcoCmd(idx) {
+      const eco = stateData?.ecosystems?.[idx];
+      if (eco?.best?.apply_cmd) {
+        copyText(eco.best.apply_cmd, eco.title + ' (' + eco.best.name + ')');
+      }
     }
 
     function selectCap(cap, btn) {
@@ -206,6 +254,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       document.querySelectorAll('#node-subtabs button').forEach(b => b.classList.remove('active'));
       if (btn) btn.classList.add('active');
       renderNodes();
+      renderEcos();
     }
 
     function fmtTime(ts) {
@@ -337,6 +386,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       document.getElementById('meta-docker').textContent = bestText('docker-registry');
 
       renderNodes();
+      renderEcos();
 
       const logs = stateData.traffic || [];
       const recentEl = document.getElementById('recent-rows');
