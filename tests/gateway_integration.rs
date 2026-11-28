@@ -92,6 +92,26 @@ async fn test_gateway_http_endpoints_and_csrf_token_guard() {
         .unwrap();
     assert_eq!(ok_tok.status(), 404);
 
+    // 6b. 控制 API 参数校验：缺少 enabled 字段返回 400
+    let bad_body = client
+        .post(format!("{base}/api/env/github"))
+        .header("X-Dev-Accel-Token", &valid_token)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_body.status(), 400);
+
+    // 6c. Cargo 开关安全拒绝（不自动改写 config.toml）
+    let cargo_reject = client
+        .post(format!("{base}/api/env/eco"))
+        .header("X-Dev-Accel-Token", &valid_token)
+        .json(&serde_json::json!({"id": "cargo", "enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cargo_reject.status(), 500);
+
     // 7. Docker /v2/ 直接返回 200 OK
     let v2 = client.get(format!("{base}/v2/")).send().await.unwrap();
     assert_eq!(v2.status(), 200);

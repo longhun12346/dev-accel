@@ -367,3 +367,108 @@ async fn e2e_sensitive_auth_never_leaks_to_public_mirror() {
     gw_task.abort();
     mirror_task.abort();
 }
+
+/// E2E 4: 探活器防“假阳性 200”验证（48B 静态页 / 无效 Git refs / 无效 Docker JSON 必须判失败）
+#[tokio::test]
+async fn e2e_prober_rejects_fake_200_and_invalid_payloads() {
+    let (fake_port, fake_task) = spawn_mock_http(move |_req| {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/html")
+            .body(Full::new(Bytes::from_static(
+                b"<html>blocked or static landing page 48B</html>",
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let prober = Prober::new(Duration::from_secs(3)).unwrap();
+    let fake_gh = MirrorNode::new(
+        "fake-gh",
+        format!("http://127.0.0.1:{fake_port}/"),
+        "fake",
+        [Capability::GithubRelease, Capability::GithubRaw, Capability::GitClone],
+    );
+    let fake_dk = MirrorNode::new(
+        "fake-dk",
+        format!("http://127.0.0.1:{fake_port}"),
+        "fake",
+        [Capability::DockerRegistry],
+    );
+
+    let r_rel = prober.probe(&fake_gh, Capability::GithubRelease).await;
+    assert!(!r_rel.ok);
+    assert!(r_rel.reason.as_deref().unwrap_or("").starts_with("fake-200"));
+
+    let r_raw = prober.probe(&fake_gh, Capability::GithubRaw).await;
+    assert!(!r_raw.ok);
+    assert!(r_raw.reason.as_deref().unwrap_or("").starts_with("fake-200"));
+
+    let r_git = prober.probe(&fake_gh, Capability::GitClone).await;
+    assert!(!r_git.ok);
+    assert_eq!(r_git.reason.as_deref(), Some("invalid-git-refs"));
+
+    let r_dk = prober.probe(&fake_dk, Capability::DockerRegistry).await;
+    assert!(!r_dk.ok);
+    assert_eq!(r_dk.reason.as_deref(), Some("invalid-manifest-json"));
+
+    fake_task.abort();
+}
+
+/// E2E 5: HTTPS CONNECT 非白名单域名纯 TCP 透传验证（绝不做 MITM）
+#[tokio::test]
+async fn e2e_connect_non_whitelist_tcp_passthrough() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 启动一个本地 TCP Echo 服务模拟非白名单目标
+    let echo_port = pick_free_port();
+    let echo_listener = TcpListener::bind(("127.0.0.1", echo_port)).await.unwrap();
+    let echo_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = echo_listener.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = sock.read(&mut buf).await {
+                let _ = sock.write_all(&buf[..n]).await;
+            }
+        }
+    });
+
+    let prober = Prober::new(Duration::from_secs(3)).unwrap();
+    let scheduler = Arc::new(Scheduler::new(vec![], prober));
+    let gw_port = pick_free_port();
+    let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
+    let gw_task = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move {
+            let _ = s.run().await;
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    wait_health(&client, gw_port).await;
+
+    // 向网关发起 CONNECT 127.0.0.1:<echo_port>
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", gw_port))
+        .await
+        .unwrap();
+    let req = format!(
+        "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+
+    let mut hdr_buf = [0u8; 256];
+    let n = stream.read(&mut hdr_buf).await.unwrap();
+    let hdr_str = String::from_utf8_lossy(&hdr_buf[..n]);
+    assert!(hdr_str.contains("200"), "expected 200 OK for CONNECT, got: {hdr_str}");
+
+    // 隧道建立后发送明文负载，应原样回显（证明未进行 TLS MITM）
+    stream.write_all(b"ping-passthrough").await.unwrap();
+    let mut echo_buf = [0u8; 32];
+    let m = stream.read(&mut echo_buf).await.unwrap();
+    assert_eq!(&echo_buf[..m], b"ping-passthrough");
+
+    gw_task.abort();
+    echo_task.abort();
+}

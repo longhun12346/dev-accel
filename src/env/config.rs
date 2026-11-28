@@ -58,7 +58,15 @@ impl UserConfig {
 pub fn load_merged_nodes(builtins: Vec<MirrorNode>) -> Vec<MirrorNode> {
     let custom: Vec<MirrorNode> = load_nodes_file(&default_mirrors_path());
     let cached: Vec<MirrorNode> = load_nodes_file(&default_remote_cache_path());
+    merge_node_layers(custom, cached, builtins)
+}
 
+/// 纯函数三层合并去重（同名节点高优先级覆盖低优先级）
+pub fn merge_node_layers(
+    custom: Vec<MirrorNode>,
+    cached: Vec<MirrorNode>,
+    builtins: Vec<MirrorNode>,
+) -> Vec<MirrorNode> {
     let mut seen = HashSet::new();
     let mut merged = Vec::with_capacity(custom.len() + cached.len() + builtins.len());
     for node in custom.into_iter().chain(cached).chain(builtins) {
@@ -196,5 +204,33 @@ mod tests {
         assert!(loaded.enabled_ecosystems.contains("npm"));
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_merge_node_layers_priority_and_dedup() {
+        use crate::core::model::Capability;
+        let custom = vec![MirrorNode::new(
+            "n1",
+            "https://custom-n1/",
+            "custom",
+            [Capability::GithubRelease],
+        )];
+        let cached = vec![
+            MirrorNode::new("n1", "https://cached-n1/", "cached", [Capability::GithubRelease]),
+            MirrorNode::new("n2", "https://cached-n2/", "cached", [Capability::GitClone]),
+        ];
+        let builtins = vec![
+            MirrorNode::new("n2", "https://builtin-n2/", "builtin", [Capability::GitClone]),
+            MirrorNode::new("n3", "https://builtin-n3/", "builtin", [Capability::DockerRegistry]),
+        ];
+
+        let merged = merge_node_layers(custom, cached, builtins);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].id, "n1");
+        assert_eq!(merged[0].base_url, "https://custom-n1/");
+        assert_eq!(merged[1].id, "n2");
+        assert_eq!(merged[1].base_url, "https://cached-n2/");
+        assert_eq!(merged[2].id, "n3");
+        assert_eq!(merged[2].base_url, "https://builtin-n3/");
     }
 }
