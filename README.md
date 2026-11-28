@@ -73,3 +73,16 @@ cargo run -- restore
 - 详细架构与分阶段规划见 [docs/design.md](docs/design.md)
 - 产品演进与 Milestone A~C 落地规划见 [docs/roadmap.md](docs/roadmap.md)
 - 公共加速源与本地接入实测调研见 [docs/research.md](docs/research.md)
+- 安全边界与漏洞披露见 [SECURITY.md](SECURITY.md)
+- 参与贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)
+
+## 致谢与声明
+
+`dev-accel` 本身**不提供任何中转服务器**，所有加速能力均基于社区公益加速站与国内高校/云厂商公开镜像源的本机测速调度与容灾优选。
+
+衷心感谢以下公益加速站、开源镜像站与社区维护者的无私付出：
+- **GitHub 公益加速站**：`gh-proxy`、`ghfast`、`dpik`、`geekertao`、`chjina`、`nxnow` 等
+- **Docker 公共镜像服务**：`DaoCloud`、`1ms`、`1Panel`、`轩辕`、`dockerproxy` 等
+- **包管理器与开源镜像站**：清华大学 TUNA、中科大 USTC、阿里云、腾讯云、华为云、`npmmirror`、`hf-mirror`、`goproxy.cn`、`rsproxy` 等
+
+请各位开发者合理使用公共公益资源，切勿用于恶意刷流或滥用。本项目采用 [MIT License](LICENSE) 开源。
