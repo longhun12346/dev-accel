@@ -1,11 +1,46 @@
 #[cfg(windows)]
-pub fn spawn_tray_thread(ui_url: String) {
+fn build_tray_rgba_icon() -> Vec<u8> {
+    // 16x16 圆角深蓝底 + 亮白色闪电加速符号（零外部图片依赖，辨识度清晰）
+    let mut rgba = vec![0u8; 16 * 16 * 4];
+    let set_px = |buf: &mut [u8], x: usize, y: usize, color: [u8; 4]| {
+        let idx = (y * 16 + x) * 4;
+        buf[idx..idx + 4].copy_from_slice(&color);
+    };
+
+    let bg = [0x0ea, 0x5e, 0xe9, 0xff]; // #0ea5e9 天蓝底
+    let fg = [0xff, 0xff, 0xff, 0xff]; // 白色闪电
+
+    for y in 0..16 {
+        for x in 0..16 {
+            // 裁去四个 2x2 圆角
+            let corner = (x < 2 || x > 13) && (y < 2 || y > 13);
+            if !corner {
+                set_px(&mut rgba, x, y, bg);
+            }
+        }
+    }
+
+    // 绘制居中闪电符号
+    let bolt: &[(usize, usize)] = &[
+        (9, 2), (8, 3), (9, 3), (7, 4), (8, 4), (6, 5), (7, 5), (5, 6), (6, 6),
+        (5, 7), (6, 7), (7, 7), (8, 7), (9, 7), (10, 7),
+        (8, 8), (9, 8), (10, 8),
+        (8, 9), (9, 9), (7, 10), (8, 10), (7, 11), (8, 11), (6, 12), (7, 12), (6, 13),
+    ];
+    for &(x, y) in bolt {
+        set_px(&mut rgba, x, y, fg);
+    }
+    rgba
+}
+
+#[cfg(windows)]
+pub fn spawn_tray_thread(ui_url: String, port: u16, api_token: String) {
     use crate::env::runtime::default_runtime_path;
     use crate::env::state::EnvStateSnapshot;
     use crate::env::watchdog::{default_state_path, restore_snapshot};
     use std::process::Command;
     use tracing::{info, warn};
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
     use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -16,12 +51,7 @@ pub fn spawn_tray_thread(ui_url: String) {
         unsafe {
             let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         }
-        // 生成一个 16x16 纯色 RGBA 图标（天蓝色 #38bdf8），零外部图片文件依赖
-        let mut rgba = Vec::with_capacity(16 * 16 * 4);
-        for _ in 0..(16 * 16) {
-            rgba.extend_from_slice(&[0x38, 0xbd, 0xf8, 0xff]);
-        }
-        let icon = match Icon::from_rgba(rgba, 16, 16) {
+        let icon = match Icon::from_rgba(build_tray_rgba_icon(), 16, 16) {
             Ok(i) => i,
             Err(e) => {
                 warn!(error = %e, "failed to create tray icon image");
@@ -30,11 +60,23 @@ pub fn spawn_tray_thread(ui_url: String) {
         };
 
         let menu = Menu::new();
-        let item_open = MenuItem::new("打开控制台", true, None);
-        let item_quit = MenuItem::new("安全退出（并还原系统配置）", true, None);
+        let item_status = MenuItem::new(format!("dev-accel 运行中 (127.0.0.1:{port})"), false, None);
+        let item_open = MenuItem::new("打开 Web 控制台", true, None);
+        let item_probe = MenuItem::new("立即重新测速", true, None);
+        let item_restore = MenuItem::new("还原系统接管配置", true, None);
+        let item_quit = MenuItem::new("安全退出（并还原配置）", true, None);
+
         let open_id = item_open.id().clone();
+        let probe_id = item_probe.id().clone();
+        let restore_id = item_restore.id().clone();
         let quit_id = item_quit.id().clone();
+
+        let _ = menu.append(&item_status);
+        let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_open);
+        let _ = menu.append(&item_probe);
+        let _ = menu.append(&item_restore);
+        let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_quit);
 
         let _tray = match TrayIconBuilder::new()
@@ -74,8 +116,29 @@ pub fn spawn_tray_thread(ui_url: String) {
             while let Ok(ev) = menu_rx.recv() {
                 if ev.id == open_id {
                     let _ = Command::new("cmd").args(["/C", "start", "", &ui_url]).spawn();
+                } else if ev.id == probe_id {
+                    let _ = Command::new("curl.exe")
+                        .args([
+                            "-s",
+                            "-X",
+                            "POST",
+                            "-H",
+                            &format!("X-Dev-Accel-Token: {api_token}"),
+                            &format!("http://127.0.0.1:{port}/api/probe"),
+                        ])
+                        .spawn();
+                } else if ev.id == restore_id {
+                    let _ = Command::new("curl.exe")
+                        .args([
+                            "-s",
+                            "-X",
+                            "POST",
+                            "-H",
+                            &format!("X-Dev-Accel-Token: {api_token}"),
+                            &format!("http://127.0.0.1:{port}/api/env/restore"),
+                        ])
+                        .spawn();
                 } else if ev.id == quit_id {
-                    // 安全退出前主动还原所有系统接管配置并清理状态文件
                     let state_path = default_state_path();
                     if let Ok(Some(snap)) = EnvStateSnapshot::load_from(&state_path) {
                         restore_snapshot(&snap);
@@ -98,4 +161,4 @@ pub fn spawn_tray_thread(ui_url: String) {
 }
 
 #[cfg(not(windows))]
-pub fn spawn_tray_thread(_ui_url: String) {}
+pub fn spawn_tray_thread(_ui_url: String, _port: u16, _api_token: String) {}

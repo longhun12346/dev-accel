@@ -62,6 +62,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     <div class="brand">
       <span class="dot"></span>
       <h1>dev-accel 控制台</h1>
+      <span id="direct-badge" class="badge direct">直连检测中...</span>
     </div>
     <div class="nav">
       <button id="nav-overview" class="active" onclick="switchView('overview')">概览</button>
@@ -125,7 +126,10 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
 
       <div class="section-title">
         <span>最近请求动态（实时反馈）</span>
-        <button class="btn secondary" onclick="switchView('logs')">查看全部日志</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn" onclick="verifyAccel(this)">验证加速</button>
+          <button class="btn secondary" onclick="switchView('logs')">查看全部日志</button>
+        </div>
       </div>
       <table>
         <thead>
@@ -180,7 +184,27 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         </div>
       </div>
 
-      <div class="section-title"><span>完整转发日志（最近 60 条）</span></div>
+      <div class="card" style="margin-bottom:16px;">
+        <div class="card-head">
+          <span class="card-title">系统接管体检状态（实时读取本机真实配置）</span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;font-size:12px;color:var(--muted);">
+          <div>winget 下载器：<code id="diag-winget">-</code></div>
+          <div>WinINET PAC：<code id="diag-pac">-</code></div>
+          <div>Git 代理：<code id="diag-git">-</code></div>
+          <div>运行日志：<code id="diag-log">-</code></div>
+        </div>
+      </div>
+
+      <div class="section-title">
+        <span>完整转发日志（最近 60 条）</span>
+        <div class="subtabs" id="log-filters" style="margin-bottom:0;">
+          <button class="active" onclick="setLogFilter('all', this)">全部</button>
+          <button onclick="setLogFilter('accel', this)">已加速</button>
+          <button onclick="setLogFilter('direct', this)">强制直连</button>
+          <button onclick="setLogFilter('err', this)">失败</button>
+        </div>
+      </div>
       <table>
         <thead>
           <tr><th>时间</th><th>方法</th><th>目标路径</th><th>路由去向</th><th>状态</th><th>说明</th></tr>
@@ -196,6 +220,29 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     const TOKEN = new URLSearchParams(location.search).get('token') || '';
     let stateData = null;
     let activeCap = 'github-release';
+    let logFilter = 'all';
+
+    function setLogFilter(f, btn) {
+      logFilter = f;
+      document.querySelectorAll('#log-filters button').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      renderLogs();
+    }
+
+    async function verifyAccel(btn) {
+      btn.disabled = true;
+      btn.textContent = '验证中...';
+      try {
+        await apiPost('/api/verify');
+        toast('验证成功！已在下方实时动态中记录本次转发');
+        await loadStatus();
+      } catch (e) {
+        toast('验证失败: ' + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '验证加速';
+      }
+    }
 
     function toast(msg) {
       const el = document.getElementById('toast');
@@ -236,7 +283,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
             <div class="card-desc">${eco.note}</div>
             <div style="margin-bottom:12px;">${rows}</div>
             <button class="btn secondary" style="width:100%;" ${best ? '' : 'disabled'} onclick="copyEcoCmd(${idx})">
-              ${best ? '一键复制 ' + best.name + ' 换源命令' : '等待测速完成'}
+              ${best ? (eco.apply_label || '复制命令') + '（' + best.name + '）' : '等待测速完成'}
             </button>
           </div>`;
       }).join('');
@@ -369,10 +416,61 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       }
     }
 
+    function renderLogs() {
+      const logs = stateData?.traffic || [];
+      const recentEl = document.getElementById('recent-rows');
+      const allEl = document.getElementById('all-log-rows');
+
+      if (logs.length === 0) {
+        recentEl.innerHTML = '<tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无请求记录，可点击上方「验证加速」或执行 winget / git clone 实时查看</td></tr>';
+      } else {
+        recentEl.innerHTML = logs.slice(0, 6).map(r => `
+          <tr>
+            <td>${fmtTime(r.ts_secs)}</td>
+            <td>${r.method}</td>
+            <td style="max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.target}</td>
+            <td><span class="badge ${r.accelerated ? 'ok' : 'direct'}">${r.via}</span></td>
+            <td>${r.status}</td>
+          </tr>`).join('');
+      }
+
+      const filtered = logs.filter(r => {
+        if (logFilter === 'accel') return r.accelerated;
+        if (logFilter === 'direct') return !r.accelerated;
+        if (logFilter === 'err') return r.status >= 400;
+        return true;
+      });
+      if (filtered.length === 0) {
+        allEl.innerHTML = '<tr><td colspan="6" style="color:var(--muted);text-align:center;">当前筛选条件下暂无日志</td></tr>';
+      } else {
+        allEl.innerHTML = filtered.map(r => `
+          <tr>
+            <td>${fmtTime(r.ts_secs)}</td>
+            <td>${r.method}</td>
+            <td style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.target}</td>
+            <td><span class="badge ${r.accelerated ? 'ok' : 'direct'}">${r.via}</span></td>
+            <td>${r.status}</td>
+            <td>${r.note}</td>
+          </tr>`).join('');
+      }
+    }
+
     async function loadStatus() {
       const res = await fetch('/api/status');
       stateData = await res.json();
       const env = stateData.env || {};
+
+      const directBadge = document.getElementById('direct-badge');
+      if (stateData.direct_preferred) {
+        directBadge.textContent = `直连优先 (${stateData.direct_github_ms}ms)`;
+        directBadge.className = 'badge ok';
+      } else if (stateData.direct_github_ms != null) {
+        directBadge.textContent = `直连 ${stateData.direct_github_ms}ms · 加速模式`;
+        directBadge.className = 'badge direct';
+      } else {
+        directBadge.textContent = '加速模式';
+        directBadge.className = 'badge direct';
+      }
 
       document.getElementById('banner-guide').classList.toggle('hidden', !!env.ca_installed && (env.github_accel_enabled || env.git_accel_enabled));
       document.getElementById('banner-proxy').classList.toggle('hidden', !env.global_proxy_enabled);
@@ -383,38 +481,18 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       caBadge.textContent = env.ca_installed ? '根证书已信任' : '未安装根证书';
       caBadge.className = 'badge ' + (env.ca_installed ? 'ok' : 'bad');
 
+      document.getElementById('diag-winget').textContent = env.winget_downloader || '-';
+      document.getElementById('diag-pac').textContent = env.pac_url || '-';
+      document.getElementById('diag-git').textContent = env.git_proxy || '-';
+      document.getElementById('diag-log').textContent = env.log_path || '-';
+
       document.getElementById('meta-github').textContent = bestText('github-release');
       document.getElementById('meta-git').textContent = bestText('git-clone');
       document.getElementById('meta-docker').textContent = bestText('docker-registry');
 
       renderNodes();
       renderEcos();
-
-      const logs = stateData.traffic || [];
-      const recentEl = document.getElementById('recent-rows');
-      const allEl = document.getElementById('all-log-rows');
-      if (logs.length === 0) {
-        recentEl.innerHTML = '<tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无请求记录，执行 winget / git clone / docker pull 后将实时显示</td></tr>';
-        allEl.innerHTML = '<tr><td colspan="6" style="color:var(--muted);text-align:center;">暂无转发日志</td></tr>';
-      } else {
-        recentEl.innerHTML = logs.slice(0, 6).map(r => `
-          <tr>
-            <td>${fmtTime(r.ts_secs)}</td>
-            <td>${r.method}</td>
-            <td style="max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.target}</td>
-            <td><span class="badge ${r.accelerated ? 'ok' : 'direct'}">${r.via}</span></td>
-            <td>${r.status}</td>
-          </tr>`).join('');
-        allEl.innerHTML = logs.map(r => `
-          <tr>
-            <td>${fmtTime(r.ts_secs)}</td>
-            <td>${r.method}</td>
-            <td style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.target}</td>
-            <td><span class="badge ${r.accelerated ? 'ok' : 'direct'}">${r.via}</span></td>
-            <td>${r.status}</td>
-            <td>${r.note}</td>
-          </tr>`).join('');
-      }
+      renderLogs();
     }
 
     loadStatus();

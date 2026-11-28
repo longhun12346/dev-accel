@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use dev_accel::core::{
@@ -60,6 +62,16 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Release 无黑框模式下，若用户从命令行传入子命令（如 probe / doctor / restore），自动附加到父控制台输出
+    #[cfg(all(windows, not(debug_assertions)))]
+    if std::env::args().len() > 1 {
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
+
     let log_path = init_logging().ok();
     if let Some(ref p) = log_path {
         info!(pid = std::process::id(), log_file = %p.display(), "dev-accel started");
@@ -144,7 +156,7 @@ async fn run_serve(port: u16, no_tray: bool) -> Result<()> {
     });
 
     if !no_tray {
-        spawn_tray_thread(ui_url.clone());
+        spawn_tray_thread(ui_url.clone(), port, token.clone());
         // 稍微等待 150ms 确保本地端口监听就绪后立即打开 Web 控制台
         let url_to_open = ui_url.clone();
         tokio::spawn(async move {

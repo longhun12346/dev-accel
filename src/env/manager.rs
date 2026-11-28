@@ -1,15 +1,17 @@
 use crate::env::ca::LocalCaBundle;
-use crate::env::git::{apply_git_github_proxy, restore_git_github_proxy};
+use crate::env::git::{apply_git_github_proxy, get_global_git_config, restore_git_github_proxy};
 use crate::env::runtime::default_app_data_dir;
 use crate::env::state::{EnvStateSnapshot, TakeoverEntry};
 use crate::env::watchdog::default_state_path;
 use crate::env::winget::{
-    apply_winget_wininet, default_winget_settings_path, restore_winget_downloader,
+    apply_winget_wininet, default_winget_settings_path, get_winget_downloader,
+    restore_winget_downloader,
 };
 use crate::env::wininet::{
-    apply_pac_url, install_user_root_ca, is_global_proxy_enabled, is_user_root_ca_installed,
-    restore_pac_url, uninstall_user_root_ca,
+    apply_pac_url, get_pac_url, install_user_root_ca, is_global_proxy_enabled,
+    is_user_root_ca_installed, restore_pac_url, uninstall_user_root_ca,
 };
+use crate::logging::default_log_path;
 use anyhow::Result;
 use serde::Serialize;
 use tokio::sync::Mutex;
@@ -21,6 +23,10 @@ pub struct EnvStatusView {
     pub github_accel_enabled: bool,
     pub git_accel_enabled: bool,
     pub docker_mirror_url: String,
+    pub winget_downloader: String,
+    pub pac_url: String,
+    pub git_proxy: String,
+    pub log_path: String,
 }
 
 /// 统一管理外部系统/工具配置接管与安全回滚
@@ -51,12 +57,30 @@ impl EnvManager {
             .iter()
             .any(|e| e.key == "git:http.https://github.com.proxy");
 
+        let wg_path = default_winget_settings_path();
+        let winget_downloader = get_winget_downloader(&wg_path)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "默认".into());
+        let pac_url = get_pac_url()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "未设置".into());
+        let git_proxy = get_global_git_config("http.https://github.com.proxy")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "未设置".into());
+
         EnvStatusView {
             ca_installed: is_user_root_ca_installed(),
             global_proxy_enabled: is_global_proxy_enabled(),
             github_accel_enabled,
             git_accel_enabled,
             docker_mirror_url: format!("http://127.0.0.1:{}", self.port),
+            winget_downloader,
+            pac_url,
+            git_proxy,
+            log_path: default_log_path().display().to_string(),
         }
     }
 
@@ -75,6 +99,9 @@ impl EnvManager {
 
     /// 开关 GitHub & winget 加速（联动 WinINET PAC + winget `wininet`）
     pub async fn set_github_accel(&self, enabled: bool) -> Result<()> {
+        if enabled && !is_user_root_ca_installed() {
+            anyhow::bail!("请先安装受限本地根证书，再开启 GitHub & winget 加速（避免 HTTPS 证书错误）");
+        }
         let mut snap = self.snapshot.lock().await;
         let wg_path = default_winget_settings_path();
 
@@ -110,6 +137,9 @@ impl EnvManager {
 
     /// 开关 Git Clone 加速（联动 `http.https://github.com.proxy`）
     pub async fn set_git_accel(&self, enabled: bool) -> Result<()> {
+        if enabled && !is_user_root_ca_installed() {
+            anyhow::bail!("请先安装受限本地根证书，再开启 Git Clone 加速（避免 Git TLS 校验失败）");
+        }
         let mut snap = self.snapshot.lock().await;
         let proxy_url = format!("http://127.0.0.1:{}", self.port);
 

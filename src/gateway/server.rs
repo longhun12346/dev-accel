@@ -242,6 +242,26 @@ impl GatewayServer {
                 self.scheduler.probe_all(8).await;
                 Ok(())
             }
+            "/api/verify" => {
+                // 发送一条真实测试请求验证当前加速链路并写入实时日志
+                let test_url = "https://raw.githubusercontent.com/octocat/Hello-World/master/README";
+                let headers = hyper::HeaderMap::new();
+                let resp = self
+                    .route_and_forward_github(
+                        &Method::GET,
+                        "raw.githubusercontent.com",
+                        "/octocat/Hello-World/master/README",
+                        test_url,
+                        &headers,
+                        Bytes::new(),
+                    )
+                    .await;
+                if resp.status().is_success() {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("验证请求返回 HTTP {}", resp.status().as_u16()))
+                }
+            }
             "/api/ca/install" => self.env_mgr.install_ca(),
             "/api/ca/uninstall" => {
                 let _ = self.env_mgr.restore_all().await;
