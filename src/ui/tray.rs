@@ -98,7 +98,7 @@ pub fn spawn_tray_thread(ui_url: String, port: u16, api_token: String) {
     use crate::env::watchdog::{default_state_path, restore_snapshot};
     use tracing::{info, warn};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetMessageW, TranslateMessage, MSG,
@@ -138,6 +138,7 @@ pub fn spawn_tray_thread(ui_url: String, port: u16, api_token: String) {
 
         let _tray = match TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .with_tooltip("dev-accel 本地智能加速网关（左键打开控制台）")
             .with_icon(icon)
             .build()
@@ -158,6 +159,7 @@ pub fn spawn_tray_thread(ui_url: String, port: u16, api_token: String) {
             while let Ok(ev) = tray_rx.recv() {
                 if let TrayIconEvent::Click {
                     button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
                     ..
                 } = ev
                 {
