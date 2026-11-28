@@ -1,12 +1,12 @@
+use crate::env::runtime::silent_command;
 use crate::env::state::TakeoverEntry;
 use anyhow::Result;
-use std::process::Command;
 
 const GIT_GITHUB_PROXY_KEY: &str = "http.https://github.com.proxy";
 
 /// 读取全局 git config 指定键的当前值
 pub fn get_global_git_config(key: &str) -> Result<Option<String>> {
-    let output = Command::new("git")
+    let output = silent_command("git")
         .args(["config", "--global", "--get", key])
         .output()?;
     if output.status.success() {
@@ -24,7 +24,7 @@ pub fn get_global_git_config(key: &str) -> Result<Option<String>> {
 /// 接管 `http.https://github.com.proxy`，并返回用于安全回滚的快照条目
 pub fn apply_git_github_proxy(proxy_url: &str) -> Result<TakeoverEntry> {
     let original = get_global_git_config(GIT_GITHUB_PROXY_KEY)?;
-    let status = Command::new("git")
+    let status = silent_command("git")
         .args(["config", "--global", GIT_GITHUB_PROXY_KEY, proxy_url])
         .status()?;
     if !status.success() {
@@ -46,7 +46,7 @@ pub fn restore_git_github_proxy(entry: &TakeoverEntry) -> Result<bool> {
 
     match &entry.original_value {
         Some(orig) => {
-            let status = Command::new("git")
+            let status = silent_command("git")
                 .args(["config", "--global", GIT_GITHUB_PROXY_KEY, orig])
                 .status()?;
             if !status.success() {
@@ -54,7 +54,7 @@ pub fn restore_git_github_proxy(entry: &TakeoverEntry) -> Result<bool> {
             }
         }
         None => {
-            let _ = Command::new("git")
+            let _ = silent_command("git")
                 .args(["config", "--global", "--unset", GIT_GITHUB_PROXY_KEY])
                 .status()?;
         }

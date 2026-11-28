@@ -35,10 +35,9 @@ fn build_tray_rgba_icon() -> Vec<u8> {
 
 #[cfg(windows)]
 pub fn spawn_tray_thread(ui_url: String, port: u16, api_token: String) {
-    use crate::env::runtime::default_runtime_path;
+    use crate::env::runtime::{default_runtime_path, open_in_browser, silent_command};
     use crate::env::state::EnvStateSnapshot;
     use crate::env::watchdog::{default_state_path, restore_snapshot};
-    use std::process::Command;
     use tracing::{info, warn};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
@@ -104,9 +103,7 @@ pub fn spawn_tray_thread(ui_url: String, port: u16, api_token: String) {
                     ..
                 } = ev
                 {
-                    let _ = Command::new("cmd")
-                        .args(["/C", "start", "", &ui_for_click])
-                        .spawn();
+                    open_in_browser(&ui_for_click);
                 }
             }
         });
@@ -115,9 +112,9 @@ pub fn spawn_tray_thread(ui_url: String, port: u16, api_token: String) {
         std::thread::spawn(move || {
             while let Ok(ev) = menu_rx.recv() {
                 if ev.id == open_id {
-                    let _ = Command::new("cmd").args(["/C", "start", "", &ui_url]).spawn();
+                    open_in_browser(&ui_url);
                 } else if ev.id == probe_id {
-                    let _ = Command::new("curl.exe")
+                    let _ = silent_command("curl.exe")
                         .args([
                             "-s",
                             "-X",
@@ -128,7 +125,7 @@ pub fn spawn_tray_thread(ui_url: String, port: u16, api_token: String) {
                         ])
                         .spawn();
                 } else if ev.id == restore_id {
-                    let _ = Command::new("curl.exe")
+                    let _ = silent_command("curl.exe")
                         .args([
                             "-s",
                             "-X",

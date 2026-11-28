@@ -1,7 +1,7 @@
+use crate::env::runtime::silent_command;
 use crate::env::state::TakeoverEntry;
 use anyhow::Result;
 use std::path::Path;
-use std::process::Command;
 
 const WININET_REG_PATH: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 const AUTO_CONFIG_VALUE: &str = "AutoConfigURL";
@@ -25,7 +25,7 @@ pub fn notify_wininet_refresh() {}
 /// 读取当前用户的 Windows WinINET `AutoConfigURL` (PAC) 配置（空字符串视为 None）
 #[cfg(windows)]
 pub fn get_pac_url() -> Result<Option<String>> {
-    let output = Command::new("reg")
+    let output = silent_command("reg")
         .args(["query", WININET_REG_PATH, "/v", AUTO_CONFIG_VALUE])
         .output()?;
     if !output.status.success() {
@@ -54,7 +54,7 @@ pub fn get_pac_url() -> Result<Option<String>> {
 /// 检测系统是否开启了全局代理（如 Clash/v2ray）
 #[cfg(windows)]
 pub fn is_global_proxy_enabled() -> bool {
-    let output = Command::new("reg")
+    let output = silent_command("reg")
         .args(["query", WININET_REG_PATH, "/v", "ProxyEnable"])
         .output();
     if let Ok(o) = output {
@@ -75,7 +75,7 @@ pub fn is_global_proxy_enabled() -> bool {
 #[cfg(windows)]
 pub fn apply_pac_url(pac_url: &str) -> Result<TakeoverEntry> {
     let original = get_pac_url()?;
-    let status = Command::new("reg")
+    let status = silent_command("reg")
         .args([
             "add",
             WININET_REG_PATH,
@@ -117,7 +117,7 @@ pub fn restore_pac_url(entry: &TakeoverEntry) -> Result<bool> {
     }
     match &entry.original_value {
         Some(orig) => {
-            let status = Command::new("reg")
+            let status = silent_command("reg")
                 .args([
                     "add",
                     WININET_REG_PATH,
@@ -135,7 +135,7 @@ pub fn restore_pac_url(entry: &TakeoverEntry) -> Result<bool> {
             }
         }
         None => {
-            let _ = Command::new("reg")
+            let _ = silent_command("reg")
                 .args(["delete", WININET_REG_PATH, "/v", AUTO_CONFIG_VALUE, "/f"])
                 .status()?;
         }
@@ -152,7 +152,7 @@ pub fn restore_pac_url(_entry: &TakeoverEntry) -> Result<bool> {
 /// 检测本地 Root CA 是否已被当前用户受信任根存储信任
 #[cfg(windows)]
 pub fn is_user_root_ca_installed() -> bool {
-    Command::new("certutil")
+    silent_command("certutil")
         .args(["-user", "-verifystore", "Root", ROOT_CA_CN])
         .output()
         .map(|o| o.status.success())
@@ -167,7 +167,7 @@ pub fn is_user_root_ca_installed() -> bool {
 /// 将本地 Root CA 安装到当前用户（CurrentUser\Root）受信任根证书存储（无需管理员权限）
 #[cfg(windows)]
 pub fn install_user_root_ca(root_cert_path: &Path) -> Result<()> {
-    let status = Command::new("certutil")
+    let status = silent_command("certutil")
         .args(["-user", "-addstore", "Root", &root_cert_path.to_string_lossy()])
         .status()?;
     if !status.success() {
@@ -184,7 +184,7 @@ pub fn install_user_root_ca(_root_cert_path: &Path) -> Result<()> {
 /// 从当前用户受信任根证书存储卸载本地 Root CA
 #[cfg(windows)]
 pub fn uninstall_user_root_ca() -> Result<()> {
-    let status = Command::new("certutil")
+    let status = silent_command("certutil")
         .args(["-user", "-delstore", "Root", ROOT_CA_CN])
         .status()?;
     if !status.success() {

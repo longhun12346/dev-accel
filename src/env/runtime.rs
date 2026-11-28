@@ -39,11 +39,24 @@ impl RuntimeInfo {
     }
 }
 
+/// 创建静默子进程命令（Windows 下强制附加 `CREATE_NO_WINDOW`，彻底杜绝 GUI 进程调用子命令时闪现黑框）
+pub fn silent_command(program: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// 打开默认浏览器访问指定 URL
 pub fn open_in_browser(url: &str) {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("cmd")
+        let _ = silent_command("cmd")
             .args(["/C", "start", "", url])
             .spawn();
     }

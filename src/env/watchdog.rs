@@ -1,11 +1,11 @@
 use crate::env::git::restore_git_github_proxy;
-use crate::env::runtime::{default_app_data_dir, default_runtime_path};
+use crate::env::runtime::{default_app_data_dir, default_runtime_path, silent_command};
 use crate::env::state::EnvStateSnapshot;
 use crate::env::winget::{default_winget_settings_path, restore_winget_downloader};
 use crate::env::wininet::restore_pac_url;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -17,7 +17,7 @@ pub fn default_state_path() -> PathBuf {
 /// 启动独立看门狗子进程，监控主进程存活并在异常崩溃时按 `state.json` 安全还原配置
 pub fn spawn_watchdog(parent_pid: u32, state_path: &Path) -> Result<()> {
     let exe = std::env::current_exe()?;
-    Command::new(exe)
+    silent_command(&exe.to_string_lossy())
         .args([
             "watchdog",
             "--pid",
@@ -73,9 +73,8 @@ pub fn restore_snapshot(snapshot: &EnvStateSnapshot) {
 
 #[cfg(windows)]
 pub fn is_process_alive(pid: u32) -> bool {
-    // 使用 tasklist 精准过滤 PID，避免引入额外 Win32 FFI 依赖
     let filter = format!("PID eq {pid}");
-    Command::new("tasklist")
+    silent_command("tasklist")
         .args(["/FI", &filter, "/NH"])
         .output()
         .map(|o| {
