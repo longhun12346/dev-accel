@@ -1,6 +1,9 @@
 use crate::env::git::get_global_git_config;
 use crate::env::state::EnvStateSnapshot;
 use crate::env::watchdog::default_state_path;
+use crate::env::winget::{default_winget_settings_path, get_winget_downloader};
+use crate::env::wininet::{get_pac_url, is_global_proxy_enabled, is_user_root_ca_installed};
+use crate::logging::default_log_path;
 use anyhow::Result;
 use std::process::Command;
 
@@ -32,7 +35,26 @@ pub fn run_doctor() -> Result<()> {
         _ => println!("[INFO] 未检测到 Docker CLI（本地 /v2/ 网关仍可独立启动供单测或远程调用）"),
     }
 
-    // 3. 检查是否存在异常退出遗留的接管状态快照
+    // 3. winget / WinINET / 根证书检查
+    let wg_path = default_winget_settings_path();
+    let wg_dl = get_winget_downloader(&wg_path)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "<默认/未配置>".into());
+    println!("[INFO] winget network.downloader: {wg_dl}");
+
+    let pac = get_pac_url().ok().flatten().unwrap_or_else(|| "<未设置>".into());
+    println!("[INFO] WinINET AutoConfigURL:     {pac}");
+    if is_global_proxy_enabled() {
+        println!("[WARN] 检测到系统已开启全局代理（ProxyEnable=1），请注意与 PAC 冲突");
+    }
+    println!(
+        "[INFO] 受限本地根证书信任状态:    {}",
+        if is_user_root_ca_installed() { "已信任" } else { "未安装" }
+    );
+    println!("[INFO] 运行日志文件路径:          {}", default_log_path().display());
+
+    // 4. 检查是否存在异常退出遗留的接管状态快照
     let state_path = default_state_path();
     match EnvStateSnapshot::load_from(&state_path)? {
         Some(snap) => {

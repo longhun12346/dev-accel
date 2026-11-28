@@ -14,11 +14,12 @@ use dev_accel::env::watchdog::{
 };
 use dev_accel::env::wininet::is_user_root_ca_installed;
 use dev_accel::gateway::server::GatewayServer;
+use dev_accel::logging::init_logging;
 use dev_accel::ui::tray::spawn_tray_thread;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing_subscriber::EnvFilter;
+use tracing::{info, warn};
 
 #[derive(Parser)]
 #[command(name = "dev-accel", version, about = "面向 Windows 开发者的常驻型本地智能加速网关")]
@@ -60,9 +61,10 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("dev_accel=info".parse()?))
-        .init();
+    let log_path = init_logging().ok();
+    if let Some(ref p) = log_path {
+        info!(pid = std::process::id(), log_file = %p.display(), "dev-accel started");
+    }
 
     let cli = Cli::parse();
     match cli.command {
@@ -107,6 +109,7 @@ async fn run_serve(port: u16, no_tray: bool) -> Result<()> {
     let state_path = default_state_path();
     if let Ok(Some(stale)) = EnvStateSnapshot::load_from(&state_path) {
         if !is_process_alive(stale.pid) {
+            warn!(stale_pid = stale.pid, "found stale state snapshot, restoring");
             restore_snapshot(&stale);
             let _ = std::fs::remove_file(&state_path);
         }
