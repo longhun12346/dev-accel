@@ -672,3 +672,51 @@ async fn tunnel_passthrough(
     let _ = copy_bidirectional(&mut client_io, &mut upstream).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_host_and_path_normal() {
+        assert_eq!(
+            parse_host_and_path("https://github.com/a/b/releases/download/v1/x.zip"),
+            Some((
+                "github.com".to_string(),
+                "/a/b/releases/download/v1/x.zip".to_string()
+            ))
+        );
+        // 带查询参数必须完整保留
+        assert_eq!(
+            parse_host_and_path("https://github.com/o/r.git/info/refs?service=git-upload-pack"),
+            Some((
+                "github.com".to_string(),
+                "/o/r.git/info/refs?service=git-upload-pack".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_parse_host_and_path_rejects_invalid() {
+        // 非 https 必须拒绝
+        assert_eq!(parse_host_and_path("http://github.com/a/b"), None);
+        // 缺少路径分隔符必须拒绝
+        assert_eq!(parse_host_and_path("https://github.com"), None);
+        // 完全非法输入
+        assert_eq!(parse_host_and_path("not-a-url"), None);
+        assert_eq!(parse_host_and_path(""), None);
+    }
+
+    #[test]
+    fn test_stream_and_full_body_constructors() {
+        // 构造器必须能正常生成响应体（含空体）
+        let b1 = full_body(Bytes::from_static(b"hello"));
+        let b2 = full_body(Bytes::new());
+        // 只要不 panic 即通过；额外确认类型可被 Response 使用
+        let resp = Response::builder().status(200).body(b1).unwrap();
+        assert_eq!(resp.status(), 200);
+        drop(resp);
+        drop(b2);
+    }
+}
+

@@ -342,4 +342,46 @@ mod tests {
         );
         assert_eq!(extract_pull_scope("/v2/"), None);
     }
+
+    #[test]
+    fn test_extract_pull_scope_edge_cases() {
+        // 带查询参数时必须只取路径部分
+        assert_eq!(
+            extract_pull_scope("/v2/lib/img/manifests/v1?ns=docker.io"),
+            Some("repository:lib/img:pull".to_string())
+        );
+        // tags 端点
+        assert_eq!(
+            extract_pull_scope("/v2/lib/img/tags/list"),
+            Some("repository:lib/img:pull".to_string())
+        );
+        // 非 v2 前缀、空仓库名、无匹配端点都必须返回 None
+        assert_eq!(extract_pull_scope("/v1/lib/img/manifests/latest"), None);
+        assert_eq!(extract_pull_scope("/v2//manifests/latest"), None);
+        assert_eq!(extract_pull_scope("/v2/lib/img/unknown/x"), None);
+        // 深层嵌套仓库名（含多个斜杠）必须完整保留
+        assert_eq!(
+            extract_pull_scope("/v2/a/b/c/manifests/latest"),
+            Some("repository:a/b/c:pull".to_string())
+        );
+    }
+
+    #[test]
+    fn test_extract_quoted_param_variants() {
+        let h = r#"Bearer realm="https://auth.example.com/token",service="registry.docker.io",scope="repository:x:pull""#;
+        assert_eq!(
+            extract_quoted_param(h, "realm"),
+            Some("https://auth.example.com/token")
+        );
+        assert_eq!(
+            extract_quoted_param(h, "service"),
+            Some("registry.docker.io")
+        );
+        // 不存在的 key
+        assert_eq!(extract_quoted_param(h, "missing"), None);
+        // 缺少闭合引号必须安全返回 None（绝不能 panic）
+        assert_eq!(extract_quoted_param(r#"Bearer realm="unclosed"#, "realm"), None);
+        // 空 header
+        assert_eq!(extract_quoted_param("", "realm"), None);
+    }
 }
