@@ -613,6 +613,8 @@ impl GatewayServer {
                     | "content-range"
                     | "accept-ranges"
                     | "content-disposition"
+                    | "content-encoding"
+                    | "cache-control"
                     | "etag"
                     | "last-modified"
             ) {

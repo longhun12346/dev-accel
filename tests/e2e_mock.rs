@@ -472,3 +472,78 @@ async fn e2e_connect_non_whitelist_tcp_passthrough() {
     gw_task.abort();
     echo_task.abort();
 }
+
+/// E2E 6: 转发必须保留 Content-Encoding 与 Cache-Control（否则浏览器拿 gzip 字节当 HTML 解析会全乱码）
+#[tokio::test]
+async fn e2e_forward_preserves_content_encoding() {
+    let (mirror_port, mirror_task) = spawn_mock_http(move |_req| {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/html; charset=utf-8")
+            .header("Content-Encoding", "gzip")
+            .header("Cache-Control", "max-age=60")
+            .body(Full::new(Bytes::from_static(b"\x1f\x8b\x08\x00fake-gzip")))
+            .unwrap()
+    })
+    .await;
+
+    let nodes = vec![MirrorNode::new(
+        "mock-gh",
+        format!("http://127.0.0.1:{mirror_port}/"),
+        "grp-gh",
+        [Capability::GithubRaw],
+    )];
+    let prober = Prober::new(Duration::from_secs(3)).unwrap();
+    let scheduler = Arc::new(Scheduler::new(nodes, prober));
+    scheduler
+        .apply_probe_outcome(&ProbeOutcome {
+            node_id: "mock-gh".into(),
+            capability: Capability::GithubRaw,
+            ok: true,
+            latency_ms: 30,
+            throughput_bps: None,
+            status_code: Some(200),
+            reason: None,
+        })
+        .await;
+
+    let gw_port = pick_free_port();
+    let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
+    let gw_task = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move {
+            let _ = s.run().await;
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    wait_health(&client, gw_port).await;
+
+    let resp = client
+        .get(format!(
+            "http://127.0.0.1:{gw_port}/gh/https://raw.githubusercontent.com/octocat/Hello-World/master/README"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip"),
+        "Content-Encoding must be preserved, otherwise browsers render gzip bytes as garbled HTML"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("max-age=60")
+    );
+
+    gw_task.abort();
+    mirror_task.abort();
+}
