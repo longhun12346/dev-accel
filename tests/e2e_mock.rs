@@ -547,3 +547,382 @@ async fn e2e_forward_preserves_content_encoding() {
     gw_task.abort();
     mirror_task.abort();
 }
+
+/// E2E 7: 断点续传与下载语义响应头必须完整透传（Content-Range / Accept-Ranges / Content-Disposition）
+#[tokio::test]
+async fn e2e_forward_preserves_download_semantics() {
+    let (mirror_port, mirror_task) = spawn_mock_http(move |_req| {
+        Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header(CONTENT_RANGE, "bytes 0-1023/1048576")
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Disposition", "attachment; filename=\"gh.zip\"")
+            .body(Full::new(Bytes::from(vec![b'x'; 1024])))
+            .unwrap()
+    })
+    .await;
+
+    let nodes = vec![MirrorNode::new(
+        "mock-rel",
+        format!("http://127.0.0.1:{mirror_port}/"),
+        "grp-rel",
+        [Capability::GithubRelease],
+    )];
+    let prober = Prober::new(Duration::from_secs(3)).unwrap();
+    let scheduler = Arc::new(Scheduler::new(nodes, prober));
+    for cap in [Capability::GithubRelease, Capability::GithubRaw] {
+        scheduler
+            .apply_probe_outcome(&ProbeOutcome {
+                node_id: "mock-rel".into(),
+                capability: cap,
+                ok: true,
+                latency_ms: 40,
+                throughput_bps: Some(1_000_000),
+                status_code: Some(200),
+                reason: None,
+            })
+            .await;
+    }
+
+    let gw_port = pick_free_port();
+    let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
+    let gw_task = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move {
+            let _ = s.run().await;
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    wait_health(&client, gw_port).await;
+
+    let resp = client
+        .get(format!(
+            "http://127.0.0.1:{gw_port}/gh/https://github.com/cli/cli/releases/download/v2.40.0/gh.zip"
+        ))
+        .header("Range", "bytes=0-1023")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 206);
+    assert_eq!(
+        resp.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 0-1023/1048576"),
+        "Content-Range must be preserved for resumable downloads"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("accept-ranges")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    assert!(
+        resp.headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("gh.zip"),
+        "Content-Disposition must be preserved for correct filename"
+    );
+    assert_eq!(resp.bytes().await.unwrap().len(), 1024);
+
+    gw_task.abort();
+    mirror_task.abort();
+}
+
+/// E2E 8: 全节点失败时必须回退直连，且失败节点进入冷却
+#[tokio::test]
+async fn e2e_all_mirrors_failed_falls_back_and_logs() {
+    let (mirror_port, mirror_task) = spawn_mock_http(move |_req| {
+        Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(Full::new(Bytes::from_static(b"upstream down")))
+            .unwrap()
+    })
+    .await;
+
+    let nodes = vec![MirrorNode::new(
+        "mock-dead",
+        format!("http://127.0.0.1:{mirror_port}/"),
+        "grp-dead",
+        [Capability::GithubRaw],
+    )];
+    let prober = Prober::new(Duration::from_secs(3)).unwrap();
+    let scheduler = Arc::new(Scheduler::new(nodes, prober));
+    scheduler
+        .apply_probe_outcome(&ProbeOutcome {
+            node_id: "mock-dead".into(),
+            capability: Capability::GithubRaw,
+            ok: true,
+            latency_ms: 20,
+            throughput_bps: None,
+            status_code: Some(200),
+            reason: None,
+        })
+        .await;
+
+    let gw_port = pick_free_port();
+    let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
+    let gw_task = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move {
+            let _ = s.run().await;
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    wait_health(&client, gw_port).await;
+
+    // 先命中 mock-dead（503）后回退直连真实 raw.githubusercontent.com
+    let resp = client
+        .get(format!(
+            "http://127.0.0.1:{gw_port}/gh/https://raw.githubusercontent.com/octocat/Hello-World/master/README"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "should fall back to direct and still succeed"
+    );
+
+    // 失败节点必须已进入冷却
+    let st: serde_json::Value = client
+        .get(format!("http://127.0.0.1:{gw_port}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dead_cap = st["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["capability"] == "github-raw")
+        .unwrap();
+    let dead_node = &dead_cap["nodes"].as_array().unwrap()[0];
+    assert_eq!(
+        dead_node["in_cooldown"], true,
+        "failed node must enter cooldown"
+    );
+
+    gw_task.abort();
+    mirror_task.abort();
+}
+
+/// E2E 9: 携带 Cookie 的请求绝不发往公共镜像（第二道凭证防线）
+#[tokio::test]
+async fn e2e_cookie_request_never_hits_public_mirror() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    let (mirror_port, mirror_task) = spawn_mock_http(move |_req| {
+        hits_c.fetch_add(1, Ordering::SeqCst);
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(b"MUST_NOT_HAPPEN")))
+            .unwrap()
+    })
+    .await;
+
+    let nodes = vec![MirrorNode::new(
+        "mock-gh",
+        format!("http://127.0.0.1:{mirror_port}/"),
+        "grp-gh",
+        [Capability::GithubRelease],
+    )];
+    let prober = Prober::new(Duration::from_secs(3)).unwrap();
+    let scheduler = Arc::new(Scheduler::new(nodes, prober));
+    scheduler
+        .apply_probe_outcome(&ProbeOutcome {
+            node_id: "mock-gh".into(),
+            capability: Capability::GithubRelease,
+            ok: true,
+            latency_ms: 10,
+            throughput_bps: Some(9_999_999),
+            status_code: Some(200),
+            reason: None,
+        })
+        .await;
+
+    let gw_port = pick_free_port();
+    let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
+    let gw_task = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move {
+            let _ = s.run().await;
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    wait_health(&client, gw_port).await;
+
+    let _ = client
+        .get(format!(
+            "http://127.0.0.1:{gw_port}/gh/https://github.com/org/private/releases/download/v1/a.zip"
+        ))
+        .header("Cookie", "user_session=secret")
+        .send()
+        .await;
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "Cookie-bearing request must never be forwarded to a public mirror"
+    );
+
+    gw_task.abort();
+    mirror_task.abort();
+}
+
+/// E2E 10: git-receive-pack（push）必须强制直连，绝不发往公共镜像
+#[tokio::test]
+async fn e2e_never_hits_public_mirror() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    let (mirror_port, mirror_task) = spawn_mock_http(move |_req| {
+        hits_c.fetch_add(1, Ordering::SeqCst);
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(b"MUST_NOT_HAPPEN")))
+            .unwrap()
+    })
+    .await;
+
+    let nodes = vec![MirrorNode::new(
+        "mock-git",
+        format!("http://127.0.0.1:{mirror_port}/"),
+        "grp-git",
+        [Capability::GitClone],
+    )];
+    let prober = Prober::new(Duration::from_secs(3)).unwrap();
+    let scheduler = Arc::new(Scheduler::new(nodes, prober));
+    scheduler
+        .apply_probe_outcome(&ProbeOutcome {
+            node_id: "mock-git".into(),
+            capability: Capability::GitClone,
+            ok: true,
+            latency_ms: 10,
+            throughput_bps: None,
+            status_code: Some(200),
+            reason: None,
+        })
+        .await;
+
+    let gw_port = pick_free_port();
+    let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
+    let gw_task = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move {
+            let _ = s.run().await;
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    wait_health(&client, gw_port).await;
+
+    // 模拟 git push 请求
+    let _ = client
+        .post(format!(
+            "http://127.0.0.1:{gw_port}/gh/https://github.com/org/repo.git/git-receive-pack"
+        ))
+        .body("push payload")
+        .send()
+        .await;
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "git-receive-pack (push) must never be forwarded to a public mirror"
+    );
+
+    gw_task.abort();
+    mirror_task.abort();
+}
+
+/// E2E 11: 公开 Git clone 的 info/refs 与 git-upload-pack 必须能走加速节点
+#[tokio::test]
+async fn e2e_git_clone_routes_to_mirror() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    let (mirror_port, mirror_task) = spawn_mock_http(move |_req| {
+        hits_c.fetch_add(1, Ordering::SeqCst);
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/x-git-upload-pack-advertisement")
+            .body(Full::new(Bytes::from_static(
+                b"001e# service=git-upload-pack\n0000",
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let nodes = vec![MirrorNode::new(
+        "mock-git",
+        format!("http://127.0.0.1:{mirror_port}/"),
+        "grp-git",
+        [Capability::GitClone],
+    )];
+    let prober = Prober::new(Duration::from_secs(3)).unwrap();
+    let scheduler = Arc::new(Scheduler::new(nodes, prober));
+    scheduler
+        .apply_probe_outcome(&ProbeOutcome {
+            node_id: "mock-git".into(),
+            capability: Capability::GitClone,
+            ok: true,
+            latency_ms: 10,
+            throughput_bps: None,
+            status_code: Some(200),
+            reason: None,
+        })
+        .await;
+
+    let gw_port = pick_free_port();
+    let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
+    let gw_task = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move {
+            let _ = s.run().await;
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    wait_health(&client, gw_port).await;
+
+    let resp = client
+        .get(format!(
+            "http://127.0.0.1:{gw_port}/gh/https://github.com/octocat/Hello-World.git/info/refs?service=git-upload-pack"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "public git clone must be accelerated through the mirror"
+    );
+
+    gw_task.abort();
+    mirror_task.abort();
+}
