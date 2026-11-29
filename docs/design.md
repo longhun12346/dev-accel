@@ -104,6 +104,36 @@
 
 ---
 
+## 4.1 关键机制结论（实测确认，避免误判）
+
+### PAC 无法按路径分流 HTTPS（已实机验证）
+
+2026-11-29 用系统 PAC + Edge 实机验证：PAC 中针对 `url.indexOf("/archive/")` 的分支**从未命中**，所有请求均落到通用分支。
+
+- **原因**：HTTPS 请求在 PAC 求值时只提供 `https://<host>/`，路径为空（隐私/TLS 语义限制），因此 `FindProxyForURL` 拿到的是**域名级**信息。
+- **结论**：**「是否经过网关」的决策粒度只能是域名，不能是路径**。任何“只代理 `/releases/download/` 而放行网页”的方案在本机 PAC 下不可行。
+
+### `RouteDecision::Direct` 的准确语义
+
+- 由于白名单域名已在 `CONNECT host:443` 阶段被代理，TLS 必然在网关终止，**物理上无法退回浏览器直连**。
+- 因此 `Direct` 表示「**网关自身直连上游**，不经过第三方公共加速站」，而不是「绕过网关」。
+- 这是 HTTPS + PAC + CONNECT 的机制约束，非实现缺陷。
+
+### 由此产生的两个备选演进方向（当前**未采用**）
+
+| 方案 | 做法 | 代价 |
+| :--- | :--- | :--- |
+| 域名级瘦身 | 将 `github.com` 移出 PAC，仅保留 `objects.githubusercontent.com` / `codeload.github.com` / `release-assets.githubusercontent.com` / `raw.githubusercontent.com` | 网页与 API 完全直连零 MITM；但 `github.com/.../releases/download/` 首次 302 会直连，Git clone 无法走 PAC，需改用 `insteadOf` |
+| Git 独立端口 | Git 加速改用 `url.<mirror>.insteadOf` + 独立本地转发端口，与 PAC 解耦 | 私有仓库彻底零接触；但需额外接管 Git 配置并处理 401/404 回退 |
+
+**当前决策（v0.1）**：保持 `github.com` 整域走网关、由 MITM 层做「直连/加速」判断，专注把该路径下的正确性做扎实（见下条）。
+
+### 转发必须完整保留上游响应头语义
+
+必须透传 `Content-Encoding` 与 `Cache-Control`。否则上游返回的 gzip 字节会因缺少压缩声明而被浏览器当作明文 HTML 渲染，导致**整页乱码**（已修复并加回归测试 `e2e_forward_preserves_content_encoding`）。同理需保留 `Content-Range` / `Accept-Ranges`（断点续传）与 `Content-Disposition`（下载文件名）。
+
+---
+
 ## 5. 建议的分阶段路线图
 
 - **Phase 1：统一调度内核搭建**
