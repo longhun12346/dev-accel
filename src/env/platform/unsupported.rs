@@ -38,6 +38,9 @@ pub fn set_autostart(_: bool) -> Result<()> {
 pub fn apply_github(_: &mut EnvStateSnapshot, _: u16) -> Result<()> {
     unsupported()
 }
+pub fn git_key(_: &str) -> bool {
+    false
+}
 pub fn github_key(_: &str) -> bool {
     false
 }

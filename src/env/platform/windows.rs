@@ -37,6 +37,9 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
 pub fn github_key(key: &str) -> bool {
     matches!(key, "wininet:AutoConfigURL" | "winget:network.downloader")
 }
+pub fn git_key(key: &str) -> bool {
+    key == "git:http.https://github.com.proxy"
+}
 pub fn apply_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
     if !snapshot
         .entries

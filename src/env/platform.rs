@@ -60,6 +60,25 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
 pub fn apply_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
     backend::apply_github(snapshot, port)
 }
+pub fn apply_git(snapshot: &mut EnvStateSnapshot, proxy_url: &str, ca_path: &Path) -> Result<()> {
+    use super::git::{takeover, GIT_GITHUB_CA_KEY, GIT_GITHUB_PROXY_KEY};
+    let path = super::watchdog::default_state_path();
+    let proxy = (GIT_GITHUB_PROXY_KEY, proxy_url);
+    match std::env::consts::OS {
+        "windows" => takeover(snapshot, &path, &[proxy]),
+        "macos" | "linux" => {
+            let ca = ca_path.canonicalize()?;
+            let ca = ca
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 CA path"))?;
+            takeover(snapshot, &path, &[proxy, (GIT_GITHUB_CA_KEY, ca)])
+        }
+        _ => anyhow::bail!("当前平台尚不支持 Git 接管"),
+    }
+}
+pub fn git_key(key: &str) -> bool {
+    backend::git_key(key)
+}
 pub fn github_key(key: &str) -> bool {
     backend::github_key(key)
 }

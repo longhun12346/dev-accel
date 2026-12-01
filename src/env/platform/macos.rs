@@ -271,6 +271,12 @@ fn pac_fields(config: &Value) -> Result<BTreeMap<String, Value>> {
 pub fn github_key(key: &str) -> bool {
     key.starts_with("macos:pac:")
 }
+pub fn git_key(key: &str) -> bool {
+    matches!(
+        key,
+        "git:http.https://github.com.proxy" | "git:http.https://github.com.sslCAInfo"
+    )
+}
 pub fn apply_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
     apply_pac(snapshot, port, true)
 }

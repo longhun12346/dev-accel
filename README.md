@@ -66,7 +66,7 @@ cargo run -- restore
 - 将可执行文件放在固定位置后运行 `dev-accel serve`。菜单栏提供打开控制台、测速、还原和退出。登录自启动使用用户 LaunchAgent，在下次登录时启动该路径的程序。
 - 在已登录的桌面会话中，从控制台安装用户钥匙串根证书，再开启 GitHub 下载。macOS 可能要求授权修改当前网络位置中已启用服务的 PAC。授权失败时按控制台提示重试。如果异常退出后仍有快照，在登录会话执行 `dev-accel restore`。
 - 开启 HF、rustup 或 uv 镜像后，新启动的 GUI 应用可读取 `launchctl` 环境。终端执行 `source "$HOME/Library/Application Support/dev-accel/env.sh"` 加载当前选项。已打开的终端保留其原有环境，关闭开关后请新开终端。自定义 `DEV_ACCEL_HOME` 时请使用该目录下的 `env.sh`。
-- 使用独立 CA 包的 Git 发行版可在开启 Git 代理后按单次命令指定证书，例如 `git -c "http.https://github.com.sslCAInfo=$HOME/Library/Application Support/dev-accel/ca/root-ca.crt" ls-remote https://github.com/git/git HEAD`。保持 TLS 校验开启。
+- 在 macOS 和 Linux 上开启 Git 加速时，程序会为 `https://github.com` 同时设置代理和 `sslCAInfo`，保持 TLS 校验开启。关闭时按快照恢复这两项配置，保留使用期间手动修改的值。
 - macOS 发布包为按架构区分的命令行二进制压缩包。当前工作流未配置 Developer ID 签名或公证。
 
 ### Linux 使用说明

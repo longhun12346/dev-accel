@@ -257,20 +257,30 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
 }
 
 async fn shutdown_signal() {
-    #[cfg(target_os = "macos")]
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {},
-        _ = dev_accel::ui::macos::shutdown_requested() => {},
-        _ = async {
-            if let Ok(mut signal) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                signal.recv().await;
-            } else { std::future::pending::<()>().await; }
-        } => {},
-    }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(unix)]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        let terminate = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut signal) => {
+                    signal.recv().await;
+                }
+                Err(_) => std::future::pending().await,
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let terminate = async {
+            tokio::select! {
+                _ = terminate => {},
+                _ = dev_accel::ui::macos::shutdown_requested() => {},
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate => {},
+        }
     }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 async fn run_probe(cap_filter: ProbeFilter) -> Result<()> {

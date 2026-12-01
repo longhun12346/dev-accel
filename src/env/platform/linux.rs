@@ -187,6 +187,12 @@ fn pac_state() -> Result<BTreeMap<String, String>> {
 pub fn github_key(key: &str) -> bool {
     key == PAC_KEY
 }
+pub fn git_key(key: &str) -> bool {
+    matches!(
+        key,
+        "git:http.https://github.com.proxy" | "git:http.https://github.com.sslCAInfo"
+    )
+}
 
 pub fn apply_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
     ensure!(
@@ -209,9 +215,19 @@ pub fn apply_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
         original_value: Some(serde_json::to_string(&original)?),
         applied_value: serde_json::to_string(&applied)?,
     });
-    snapshot.persist(&default_state_path())?;
-    gsettings_set("autoconfig-url", &applied["autoconfig-url"])?;
-    gsettings_set("mode", "auto")?;
+    if let Err(error) = snapshot.persist(&default_state_path()) {
+        snapshot.entries.retain(|entry| entry.key != PAC_KEY);
+        return Err(error);
+    }
+    if let Err(error) = (|| {
+        gsettings_set("autoconfig-url", &applied["autoconfig-url"])?;
+        gsettings_set("mode", "auto")
+    })() {
+        snapshot.restore_selected(&default_state_path(), github_key, |entry| {
+            restore(entry).expect("PAC entry")
+        })?;
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -220,19 +236,23 @@ pub fn restore(entry: &TakeoverEntry) -> Option<Result<bool>> {
         return None;
     }
     Some((|| {
-        let current = serde_json::to_string(&pac_state()?)?;
-        if !entry.can_safely_restore(Some(&current)) {
-            return Ok(false);
-        }
         let original: BTreeMap<String, String> = serde_json::from_str(
             entry
                 .original_value
                 .as_deref()
                 .context("missing PAC state")?,
         )?;
-        gsettings_set("autoconfig-url", &original["autoconfig-url"])?;
-        gsettings_set("mode", &original["mode"])?;
-        Ok(true)
+        let applied: BTreeMap<String, String> = serde_json::from_str(&entry.applied_value)?;
+        let mut restored = false;
+        for key in ["autoconfig-url", "mode"] {
+            let before = original.get(key).context("missing original PAC field")?;
+            let after = applied.get(key).context("missing applied PAC field")?;
+            if before != after && gsettings_get(key)? == *after {
+                gsettings_set(key, before)?;
+                restored = true;
+            }
+        }
+        Ok(restored)
     })())
 }
 

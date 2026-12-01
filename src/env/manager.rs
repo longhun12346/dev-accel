@@ -1,6 +1,6 @@
 use crate::env::ca::LocalCaBundle;
 use crate::env::config::{default_config_path, default_mirrors_path, UserConfig};
-use crate::env::git::{apply_git_github_proxy, get_global_git_config};
+use crate::env::git::get_global_git_config;
 use crate::env::platform::{
     self, global_proxy_enabled as is_global_proxy_enabled, install_ca as install_user_root_ca,
     is_ca_installed as is_user_root_ca_installed, proxy_url as get_pac_url,
@@ -8,7 +8,7 @@ use crate::env::platform::{
 };
 use crate::env::platform::{is_autostart_enabled, set_autostart, takeover_env};
 use crate::env::runtime::default_app_data_dir;
-use crate::env::state::{EnvStateSnapshot, TakeoverEntry};
+use crate::env::state::EnvStateSnapshot;
 use crate::env::user_env::{apply_goproxy, apply_npm_registry, apply_pip_index};
 use crate::env::watchdog::{default_state_path, restore_entry, restore_snapshot};
 use crate::logging::default_log_path;
@@ -139,10 +139,7 @@ impl EnvManager {
 
         let snap = self.snapshot.lock().await;
         let github_accel_enabled = snap.entries.iter().any(|e| platform::github_key(&e.key));
-        let git_accel_enabled = snap
-            .entries
-            .iter()
-            .any(|e| e.key == "git:http.https://github.com.proxy");
+        let git_accel_enabled = snap.entries.iter().any(|e| platform::git_key(&e.key));
 
         let mut eco_enabled = HashMap::new();
         eco_enabled.insert(
@@ -210,7 +207,15 @@ impl EnvManager {
                 }
             }
             if cfg.git_accel {
-                let _ = self.set_git_accel(true).await;
+                let mut snapshot = self.snapshot.lock().await;
+                let ca_path = default_app_data_dir().join("ca/root-ca.crt");
+                if let Err(error) = platform::apply_git(
+                    &mut snapshot,
+                    &format!("http://127.0.0.1:{}", self.port),
+                    &ca_path,
+                ) {
+                    tracing::warn!(%error, "请从面板重新开启 Git Clone 加速");
+                }
             }
         }
     }
@@ -260,24 +265,15 @@ impl EnvManager {
             anyhow::bail!("请先安装受限本地根证书，再开启 Git Clone 加速（避免 Git TLS 校验失败）");
         }
         let mut snap = self.snapshot.lock().await;
-        let proxy_url = format!("http://127.0.0.1:{}", self.port);
-
         if enabled {
-            if !snap
-                .entries
-                .iter()
-                .any(|e| e.key == "git:http.https://github.com.proxy")
-            {
-                let entry: TakeoverEntry = apply_git_github_proxy(&proxy_url)?;
-                snap.entries.push(entry);
-            }
-            snap.persist(&default_state_path())?;
-        } else {
-            snap.restore_selected(
-                &default_state_path(),
-                |k| k == "git:http.https://github.com.proxy",
-                restore_entry,
+            let ca_path = default_app_data_dir().join("ca/root-ca.crt");
+            platform::apply_git(
+                &mut snap,
+                &format!("http://127.0.0.1:{}", self.port),
+                &ca_path,
             )?;
+        } else {
+            snap.restore_selected(&default_state_path(), platform::git_key, restore_entry)?;
         }
         self.update_user_config(|c| c.git_accel = enabled)?;
         self.invalidate_sys_cache().await;

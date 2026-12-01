@@ -1,4 +1,4 @@
-use crate::env::git::restore_git_github_proxy;
+use crate::env::git::{restore_git_config, restore_git_github_proxy, GIT_GITHUB_CA_KEY};
 use crate::env::platform;
 use crate::env::runtime::{
     default_app_data_dir, default_runtime_path, silent_command, RuntimeInfo,
@@ -117,6 +117,7 @@ pub(crate) fn restore_entry(entry: &TakeoverEntry) -> Result<bool> {
 fn restore_tool_entry(entry: &TakeoverEntry) -> Result<bool> {
     match entry.key.as_str() {
         "git:http.https://github.com.proxy" => restore_git_github_proxy(entry),
+        "git:http.https://github.com.sslCAInfo" => restore_git_config(entry, GIT_GITHUB_CA_KEY),
         "npm:registry" => restore_npm_registry(entry),
         "pip:global.index-url" => restore_pip_index(entry),
         "go:GOPROXY" => restore_goproxy(entry),
