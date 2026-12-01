@@ -596,8 +596,7 @@ mod tests {
     #[test]
     fn generated_chain_validates_with_apple_tls_policy() {
         use security_framework::{
-            policy::{SecPolicy, SslProtocolSide},
-            trust::SecTrust,
+            policy::SecPolicy, secure_transport::SslProtocolSide, trust::SecTrust,
         };
         let ca = crate::env::ca::LocalCaBundle::generate().unwrap();
         let (leaf, _) = ca.issue_leaf_for_host("github.com").unwrap();
