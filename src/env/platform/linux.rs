@@ -291,6 +291,10 @@ fn set_systemd_env(name: &str, value: Option<&str>) -> Result<()> {
 
 fn env_export(name: &str, value: &str) -> Result<String> {
     ensure!(
+        MANAGED_ENV.contains(&name),
+        "unsupported managed environment variable"
+    );
+    ensure!(
         !value.chars().any(char::is_control),
         "invalid environment value"
     );
