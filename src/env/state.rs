@@ -98,14 +98,30 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
     #[cfg(windows)]
-    if path.exists() {
-        // Windows does not replace an existing file through rename while it
-        // is open by another reader. The process-wide lock prevents our own
-        // concurrent writers from observing the removal window.
-        std::fs::remove_file(path)?;
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let temp = file.into_temp_path();
+        let mut source: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let moved = unsafe {
+            MoveFileExW(
+                source.as_mut_ptr(),
+                target.as_mut_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        anyhow::ensure!(moved != 0, "failed to replace {}", path.display());
+        std::mem::forget(temp);
+        Ok(())
     }
-    file.persist(path)?;
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        file.persist(path)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

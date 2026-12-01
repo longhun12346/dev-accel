@@ -61,8 +61,16 @@ async fn test_gateway_http_endpoints_and_csrf_token_guard() {
     assert!(html.contains("dev-accel 控制台"));
 
     // 4. /api/status 返回结构化 JSON
+    let no_status_token = client
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_status_token.status(), 403);
+
     let st = client
         .get(format!("{base}/api/status"))
+        .header("X-Dev-Accel-Token", &valid_token)
         .send()
         .await
         .unwrap();
@@ -241,6 +249,7 @@ async fn test_status_api_response_contract() {
 
     let st: serde_json::Value = client
         .get(format!("{base}/api/status"))
+        .header("X-Dev-Accel-Token", server.api_token())
         .send()
         .await
         .unwrap()

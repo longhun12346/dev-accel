@@ -160,6 +160,17 @@ impl GatewayServer {
         }
 
         if path == "/api/status" && method == Method::GET {
+            let provided = req
+                .headers()
+                .get("x-dev-accel-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if provided != self.api_token {
+                return json_response(
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({"error": "invalid token"}),
+                );
+            }
             return self.handle_status_api().await;
         }
 

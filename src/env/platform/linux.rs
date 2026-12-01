@@ -88,11 +88,29 @@ pub fn is_ca_installed() -> bool {
     let Ok(path) = trust_path() else {
         return false;
     };
-    path.exists()
-        && local_root_der()
-            .ok()
-            .and_then(|expected| root_der(&path).ok().map(|actual| actual == expected))
-            .unwrap_or(false)
+    let Ok(expected) = local_root_der() else {
+        return false;
+    };
+    if !path.exists() || !command_available("trust", &["--version"]) {
+        return false;
+    }
+    silent_command("trust")
+        .args(["list", "--filter=ca-anchors", "--format=pem"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            let mut reader = std::io::BufReader::new(output.stdout.as_slice());
+            let certs = rustls_pemfile::certs(&mut reader)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()?;
+            Some(
+                certs
+                    .iter()
+                    .any(|cert| cert.as_ref() == expected.as_slice()),
+            )
+        })
+        .unwrap_or(false)
 }
 
 pub fn install_ca(path: &Path) -> Result<()> {
@@ -102,6 +120,7 @@ pub fn install_ca(path: &Path) -> Result<()> {
     );
     let destination = trust_path()?;
     let bytes = std::fs::read(path)?;
+    let created = !destination.exists();
     if let Ok(existing) = std::fs::read(&destination) {
         ensure!(
             existing == bytes,
@@ -113,11 +132,15 @@ pub fn install_ca(path: &Path) -> Result<()> {
     let output = silent_command("trust")
         .args(["anchor", "--store", &destination.to_string_lossy()])
         .output()?;
-    ensure!(
-        output.status.success(),
-        "p11-kit trust anchor 失败: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    if !output.status.success() {
+        if created {
+            let _ = std::fs::remove_file(&destination);
+        }
+        anyhow::bail!(
+            "p11-kit trust anchor 失败: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
     Ok(())
 }
 
@@ -371,17 +394,20 @@ pub fn apply_user_env(name: &str, value: &str) -> Result<TakeoverEntry> {
 pub fn restore_user_env(entry: &TakeoverEntry) -> Result<bool> {
     let name = entry.key.strip_prefix("env:").context("invalid env key")?;
     let current = systemd_env(name)?;
-    if !entry.can_safely_restore(current.as_deref()) {
-        return Ok(false);
-    }
+    let can_restore_systemd = entry.can_safely_restore(current.as_deref());
+    let mut changed = false;
     let path = env_file(name)?;
     if let Ok(bytes) = std::fs::read(&path) {
         if bytes == env_export(name, &entry.applied_value)?.as_bytes() {
             std::fs::remove_file(path)?;
+            changed = true;
         }
     }
-    set_systemd_env(name, entry.original_value.as_deref())?;
-    Ok(true)
+    if can_restore_systemd {
+        set_systemd_env(name, entry.original_value.as_deref())?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 fn service_path() -> Result<PathBuf> {
@@ -438,9 +464,10 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
             .status()?;
         ensure!(enable.success(), "systemctl --user enable 失败");
     } else {
-        let _ = silent_command("systemctl")
-            .args(["--user", "disable", "--now", SERVICE_NAME])
-            .status();
+        let disable = silent_command("systemctl")
+            .args(["--user", "disable", SERVICE_NAME])
+            .status()?;
+        ensure!(disable.success(), "systemctl --user disable 失败");
         if path.exists() {
             std::fs::remove_file(path)?;
         }

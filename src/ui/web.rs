@@ -524,7 +524,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     }
 
     async function loadStatus() {
-      const res = await fetch('/api/status');
+      const res = await fetch('/api/status', { headers: { 'X-Dev-Accel-Token': TOKEN } });
       stateData = await res.json();
       const env = stateData.env || {};
       const platform = env.platform || {};

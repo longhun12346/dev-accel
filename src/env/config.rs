@@ -102,9 +102,18 @@ pub async fn fetch_remote_mirrors(
         .build()?;
 
     let mut urls = vec![remote_url.to_string()];
-    if remote_url.starts_with("https://raw.githubusercontent.com/")
-        || remote_url.starts_with("https://github.com/")
-    {
+    let public_github_source = reqwest::Url::parse(remote_url).ok().is_some_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && matches!(
+                url.host_str(),
+                Some("github.com" | "raw.githubusercontent.com")
+            )
+    });
+    if public_github_source {
         for prefix in fallback_prefixes {
             let p = prefix.trim_end_matches('/');
             urls.push(format!("{p}/{remote_url}"));
