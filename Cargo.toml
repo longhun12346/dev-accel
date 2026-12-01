@@ -3,8 +3,8 @@ name = "dev-accel"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "面向 Windows 与 macOS 开发者的常驻型本地智能加速网关"
-keywords = ["macos", "windows", "github", "docker", "proxy"]
+description = "面向 Windows、macOS 与 Linux 开发者的常驻型本地智能加速网关"
+keywords = ["linux", "macos", "windows", "github", "docker", "proxy"]
 categories = ["command-line-utilities", "development-tools", "network-programming"]
 
 [dependencies]
@@ -45,6 +45,12 @@ winit = { version = "0.30", default-features = false }
 tray-icon = "0.19"
 image = { version = "0.25", default-features = false, features = ["ico"] }
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+shlex = "1"
+gtk = { version = "0.18", package = "gtk" }
+tray-icon = "0.19"
+image = { version = "0.25", default-features = false, features = ["ico"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.19"

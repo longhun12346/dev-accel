@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)](Cargo.toml)
 
-面向 Windows 与 macOS 开发者的常驻型本地智能加速网关。Windows 支持无黑框托盘，macOS 使用菜单栏托盘。
+面向 Windows、macOS 与 Linux 开发者的常驻型本地智能加速网关。Windows 支持无黑框托盘，macOS 和 Linux 使用系统托盘。
 
 ## 项目定位与目标
 
@@ -40,6 +40,7 @@
 ### 环境要求
 - Windows 10/11
 - macOS（Apple Silicon 和 Intel，CI 使用 macOS 15）
+- Linux x86_64，使用 GTK 3、libappindicator 和 systemd 用户会话时提供完整桌面集成
 - Rust 工具链（`rustc` / `cargo`）
 
 ### 构建与运行
@@ -67,6 +68,14 @@ cargo run -- restore
 - 开启 HF、rustup 或 uv 镜像后，新启动的 GUI 应用可读取 `launchctl` 环境。终端执行 `source "$HOME/Library/Application Support/dev-accel/env.sh"` 加载当前选项。已打开的终端保留其原有环境，关闭开关后请新开终端。自定义 `DEV_ACCEL_HOME` 时请使用该目录下的 `env.sh`。
 - 使用独立 CA 包的 Git 发行版可在开启 Git 代理后按单次命令指定证书，例如 `git -c "http.https://github.com.sslCAInfo=$HOME/Library/Application Support/dev-accel/ca/root-ca.crt" ls-remote https://github.com/git/git HEAD`。保持 TLS 校验开启。
 - macOS 发布包为按架构区分的命令行二进制压缩包。当前工作流未配置 Developer ID 签名或公证。
+
+### Linux 使用说明
+
+- Debian/Ubuntu 桌面托盘依赖可通过 `sudo apt install libgtk-3-0 libappindicator3-1` 安装。构建还需要 `libgtk-3-dev libappindicator3-dev libxdo-dev pkg-config`。
+- GNOME 桌面在安装 `gsettings` 的 `org.gnome.system.proxy` schema 后支持 PAC。其他桌面环境仍可使用 `--no-tray` 和本地 `/pac` 网关，并在桌面网络设置中手动配置 PAC。
+- 用户根证书通过 `p11-kit trust` 写入 `~/.local/share/pki/trust/anchors`。缺少 `trust` 命令时控制台会显示不可用，不会写入系统证书目录。
+- systemd 用户会话用于环境变量和自启动。环境变量会写入应用数据目录下的 `env.sh` 和 `env.d/`，需要在新终端执行 `source`。应用不会修改 `.bashrc`、`.zshrc` 或其他 shell 配置文件。
+- Linux 发布包按 `x86_64-unknown-linux-gnu` 构建。Wayland/X11 托盘由 `tray-icon` 通过 GTK 和 libappindicator 提供。
 
 ### 本地网关接口（默认 `127.0.0.1:18080`）
 

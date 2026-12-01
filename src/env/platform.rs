@@ -4,15 +4,19 @@ use anyhow::Result;
 use serde::Serialize;
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod unsupported;
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "linux")]
+use linux as backend;
 #[cfg(target_os = "macos")]
 use macos as backend;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 use unsupported as backend;
 #[cfg(windows)]
 use windows as backend;
@@ -74,20 +78,30 @@ pub(super) fn takeover_env(snapshot: &mut EnvStateSnapshot, name: &str, value: &
         snapshot.entries.push(entry.clone());
         snapshot.persist(&super::watchdog::default_state_path())
     })?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    snapshot.entries.push(apply_user_env(name, value)?);
+    #[cfg(target_os = "linux")]
     snapshot.entries.push(apply_user_env(name, value)?);
     Ok(())
 }
 pub(super) fn resume_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
     #[cfg(target_os = "macos")]
     return backend::apply_pac(snapshot, port, false);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        apply_github(snapshot, port)
+    }
+    #[cfg(target_os = "linux")]
     apply_github(snapshot, port)
 }
 pub(super) fn restore_unattended(entry: &TakeoverEntry) -> Option<Result<bool>> {
     #[cfg(target_os = "macos")]
     return backend::restore_pac(entry, false);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        restore(entry)
+    }
+    #[cfg(target_os = "linux")]
     restore(entry)
 }
 pub fn restore_user_env(entry: &TakeoverEntry) -> Result<bool> {
