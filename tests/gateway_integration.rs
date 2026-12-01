@@ -277,6 +277,14 @@ async fn test_status_api_response_contract() {
         );
     }
 
+    let platform = &st["env"]["platform"];
+    assert_eq!(platform["os"], std::env::consts::OS);
+    assert_eq!(platform["winget"], cfg!(windows));
+    assert_eq!(
+        platform["system_proxy"],
+        cfg!(any(windows, target_os = "macos"))
+    );
+
     // 四大能力必须齐全
     let caps: Vec<String> = st["capabilities"]
         .as_array()

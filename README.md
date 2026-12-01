@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)](Cargo.toml)
 
-面向 Windows 开发者的常驻型本地智能加速网关。单文件 ~4.1 MB，双击无黑框常驻托盘，零外部依赖。
+面向 Windows 与 macOS 开发者的常驻型本地智能加速网关。Windows 支持无黑框托盘，macOS 使用菜单栏托盘。
 
 ## 项目定位与目标
 
@@ -39,6 +39,7 @@
 
 ### 环境要求
 - Windows 10/11
+- macOS 13 或更高版本
 - Rust 工具链（`rustc` / `cargo`）
 
 ### 构建与运行
@@ -48,7 +49,7 @@
 cargo run -- probe
 cargo run -- probe --cap docker
 
-# 2. 启动本地统一智能加速网关（默认监听 127.0.0.1:18080，带 Windows 系统托盘）
+# 2. 启动本地统一智能加速网关（默认监听 127.0.0.1:18080）
 cargo run -- serve
 cargo run -- serve --port 18080 --no-tray
 
@@ -58,6 +59,8 @@ cargo run -- doctor
 # 4. 网关退出后还原遗留配置；失败项保留原值，可在排除故障后再次运行
 cargo run -- restore
 ```
+
+macOS 的 PAC 设置使用 Apple SystemConfiguration API，首次修改网络设置时会出现系统授权提示。用户环境变量会写入应用数据目录下的 `env.sh`，需要在新终端中手动执行 `source`。LaunchAgent 文件会在下一次登录时生效，应用不会修改 shell 配置文件。
 
 ### 本地网关接口（默认 `127.0.0.1:18080`）
 

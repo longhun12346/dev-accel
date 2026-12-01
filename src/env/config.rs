@@ -146,7 +146,7 @@ pub fn is_autostart_enabled() -> bool {
 
 #[cfg(not(windows))]
 pub fn is_autostart_enabled() -> bool {
-    false
+    crate::env::platform::is_autostart_enabled()
 }
 
 /// 设置或取消 Windows 开机静默自启（`"<exe>" serve --silent`）
@@ -168,8 +168,8 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn set_autostart(_enabled: bool) -> Result<()> {
-    Ok(())
+pub fn set_autostart(enabled: bool) -> Result<()> {
+    crate::env::platform::set_autostart(enabled)
 }
 
 #[cfg(test)]

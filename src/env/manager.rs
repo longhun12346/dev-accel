@@ -1,19 +1,16 @@
 use crate::env::ca::LocalCaBundle;
-use crate::env::config::{
-    default_config_path, default_mirrors_path, is_autostart_enabled, set_autostart, UserConfig,
-};
+use crate::env::config::{default_config_path, default_mirrors_path, UserConfig};
 use crate::env::git::{apply_git_github_proxy, get_global_git_config};
+use crate::env::platform::{
+    self, global_proxy_enabled as is_global_proxy_enabled, install_ca as install_user_root_ca,
+    is_ca_installed as is_user_root_ca_installed, proxy_url as get_pac_url,
+    uninstall_ca as uninstall_user_root_ca,
+};
+use crate::env::platform::{apply_user_env, is_autostart_enabled, set_autostart};
 use crate::env::runtime::default_app_data_dir;
 use crate::env::state::{EnvStateSnapshot, TakeoverEntry};
-use crate::env::user_env::{apply_goproxy, apply_npm_registry, apply_pip_index, apply_user_env};
+use crate::env::user_env::{apply_goproxy, apply_npm_registry, apply_pip_index};
 use crate::env::watchdog::{default_state_path, restore_entry, restore_snapshot};
-use crate::env::winget::{
-    apply_winget_wininet, default_winget_settings_path, get_winget_downloader,
-};
-use crate::env::wininet::{
-    apply_pac_url, get_pac_url, install_user_root_ca, is_global_proxy_enabled,
-    is_user_root_ca_installed, uninstall_user_root_ca,
-};
 use crate::logging::default_log_path;
 use anyhow::Result;
 use serde::Serialize;
@@ -35,6 +32,7 @@ struct CachedSystemProbe {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EnvStatusView {
+    pub platform: platform::Capabilities,
     pub ca_installed: bool,
     pub autostart_enabled: bool,
     pub global_proxy_enabled: bool,
@@ -91,26 +89,20 @@ impl EnvManager {
         }
 
         // 在阻塞线程池中探测系统外部命令，避免阻塞 Tokio 事件循环
-        let probed = tokio::task::spawn_blocking(|| {
-            let wg_path = default_winget_settings_path();
-            CachedSystemProbe {
-                fetched_at: Instant::now(),
-                ca_installed: is_user_root_ca_installed(),
-                autostart_enabled: is_autostart_enabled(),
-                global_proxy_enabled: is_global_proxy_enabled(),
-                winget_downloader: get_winget_downloader(&wg_path)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "默认".into()),
-                pac_url: get_pac_url()
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "未设置".into()),
-                git_proxy: get_global_git_config("http.https://github.com.proxy")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "未设置".into()),
-            }
+        let probed = tokio::task::spawn_blocking(|| CachedSystemProbe {
+            fetched_at: Instant::now(),
+            ca_installed: is_user_root_ca_installed(),
+            autostart_enabled: is_autostart_enabled(),
+            global_proxy_enabled: is_global_proxy_enabled(),
+            winget_downloader: platform::winget_status(),
+            pac_url: get_pac_url()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "未设置".into()),
+            git_proxy: get_global_git_config("http.https://github.com.proxy")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "未设置".into()),
         })
         .await
         .unwrap_or_else(|_| CachedSystemProbe {
@@ -146,10 +138,7 @@ impl EnvManager {
         ) = self.read_system_probe().await;
 
         let snap = self.snapshot.lock().await;
-        let github_accel_enabled = snap
-            .entries
-            .iter()
-            .any(|e| e.key == "wininet:AutoConfigURL");
+        let github_accel_enabled = snap.entries.iter().any(|e| platform::github_key(&e.key));
         let git_accel_enabled = snap
             .entries
             .iter()
@@ -188,6 +177,7 @@ impl EnvManager {
         );
 
         EnvStatusView {
+            platform: platform::capabilities(),
             ca_installed,
             autostart_enabled,
             global_proxy_enabled,
@@ -253,35 +243,10 @@ impl EnvManager {
             );
         }
         let mut snap = self.snapshot.lock().await;
-        let wg_path = default_winget_settings_path();
-
         if enabled {
-            let pac_url = format!("http://127.0.0.1:{}/pac", self.port);
-            if !snap
-                .entries
-                .iter()
-                .any(|e| e.key == "wininet:AutoConfigURL")
-            {
-                let pac_entry = apply_pac_url(&pac_url)?;
-                snap.entries.push(pac_entry);
-                snap.persist(&default_state_path())?;
-            }
-            if !snap
-                .entries
-                .iter()
-                .any(|e| e.key == "winget:network.downloader")
-            {
-                if let Ok(wg_entry) = apply_winget_wininet(&wg_path) {
-                    snap.entries.push(wg_entry);
-                }
-            }
-            snap.persist(&default_state_path())?;
+            platform::apply_github(&mut snap, self.port)?;
         } else {
-            snap.restore_selected(
-                &default_state_path(),
-                |k| matches!(k, "wininet:AutoConfigURL" | "winget:network.downloader"),
-                restore_entry,
-            )?;
+            snap.restore_selected(&default_state_path(), platform::github_key, restore_entry)?;
         }
         self.update_user_config(|c| c.github_accel = enabled)?;
         self.invalidate_sys_cache().await;

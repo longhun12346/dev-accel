@@ -3,6 +3,7 @@ pub mod config;
 pub mod doctor;
 pub mod git;
 pub mod manager;
+pub mod platform;
 pub mod runtime;
 pub mod state;
 pub mod user_env;

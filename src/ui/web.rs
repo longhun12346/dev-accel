@@ -95,13 +95,13 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       <div class="grid3">
         <div class="card">
           <div class="card-head">
-            <span class="card-title">GitHub 下载 & winget</span>
+            <span id="github-title" class="card-title">GitHub 下载</span>
             <label class="switch">
               <input id="sw-github" type="checkbox" onchange="toggleGithub(this.checked)" />
               <span class="slider"></span>
             </label>
           </div>
-          <div class="card-desc">联动 WinINET 白名单 PAC 与 winget <code>wininet</code> 下载器，支持大文件流式下载与断点续传。</div>
+          <div id="github-description" class="card-desc">联动 WinINET 白名单 PAC 与 winget <code>wininet</code> 下载器，支持大文件流式下载与断点续传。</div>
           <div class="card-meta" id="meta-github">最优节点: 加载中...</div>
         </div>
 
@@ -198,7 +198,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
             <span class="slider"></span>
           </label>
         </div>
-        <div class="card-desc">开启后随 Windows 开机静默常驻托盘（不弹浏览器），并自动恢复上次勾选的加速项。如需追加自建或新发现的加速源，可编辑下方自定义节点文件。</div>
+        <div class="card-desc">开启后随用户登录静默常驻菜单栏/托盘（不弹浏览器），并自动恢复上次勾选的加速项。如需追加自建或新发现的加速源，可编辑下方自定义节点文件。</div>
         <div style="font-size:12px;color:var(--muted);">自定义节点文件：<code id="diag-mirrors">-</code></div>
       </div>
 
@@ -208,7 +208,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;font-size:12px;color:var(--muted);">
           <div>winget 下载器：<code id="diag-winget">-</code></div>
-          <div>WinINET PAC：<code id="diag-pac">-</code></div>
+          <div>系统 PAC：<code id="diag-pac">-</code></div>
           <div>Git 代理：<code id="diag-git">-</code></div>
           <div>运行日志：<code id="diag-log">-</code></div>
         </div>
@@ -299,7 +299,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       try {
         await apiPost('/api/env/eco', { id, enabled });
         const needNewTerm = ['hf', 'rustup', 'pypi', 'cargo'].includes(id);
-        const suffix = (enabled && needNewTerm) ? '（环境变量需新开终端生效）' : '';
+        const suffix = (enabled && needNewTerm) ? '（' + (stateData?.env?.platform?.env_hint || '需新开终端生效') + '）' : '';
         toast((enabled ? '已开启 ' : '已还原 ') + title + ' 镜像加速' + suffix);
         await loadStatus();
       } catch (e) {
@@ -385,7 +385,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       btn.disabled = true;
       try {
         await apiPost('/api/env/recommended');
-        toast('已开启推荐加速（GitHub/winget + Git Clone）');
+        toast('已开启推荐加速（GitHub 下载 + Git Clone）');
         await loadStatus();
       } catch (e) {
         toast('开启失败: ' + e.message);
@@ -397,7 +397,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     async function toggleGithub(enabled) {
       try {
         await apiPost('/api/env/github', { enabled });
-        toast(enabled ? '已开启 GitHub & winget 加速' : '已关闭 GitHub & winget 加速');
+        toast(enabled ? '已开启 GitHub 下载加速' : '已关闭 GitHub 下载加速');
         await loadStatus();
       } catch (e) {
         toast('切换失败: ' + e.message);
@@ -408,7 +408,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     async function toggleAutostart(enabled) {
       try {
         await apiPost('/api/env/autostart', { enabled });
-        toast(enabled ? '已开启 Windows 开机静默自启' : '已取消开机自启');
+        toast(enabled ? '已开启登录静默自启' : '已取消登录自启');
         await loadStatus();
       } catch (e) {
         toast('设置失败: ' + e.message);
@@ -527,6 +527,15 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       const res = await fetch('/api/status');
       stateData = await res.json();
       const env = stateData.env || {};
+      const platform = env.platform || {};
+      document.getElementById('github-title').textContent = platform.winget ? 'GitHub 下载 & winget' : 'GitHub 下载';
+      document.getElementById('github-description').textContent = platform.os === 'macos'
+        ? '使用系统 PAC 和用户 Keychain。更改网络设置可能出现 macOS 授权提示；私密请求仍由网关直连。'
+        : '使用白名单 PAC 加速公开下载；Windows 同时配置 winget 下载器。';
+      document.getElementById('sw-github').disabled = platform.system_proxy === false;
+      document.getElementById('sw-autostart').disabled = platform.autostart === false;
+      document.getElementById('diag-winget').parentElement.hidden = platform.winget === false;
+
 
       const directBadge = document.getElementById('direct-badge');
       const direct = (stateData.direct_capabilities || []).join('、');

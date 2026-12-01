@@ -1,13 +1,10 @@
 use crate::env::git::restore_git_github_proxy;
+use crate::env::platform;
 use crate::env::runtime::{
     default_app_data_dir, default_runtime_path, silent_command, RuntimeInfo,
 };
 use crate::env::state::{EnvStateSnapshot, TakeoverEntry};
-use crate::env::user_env::{
-    restore_goproxy, restore_npm_registry, restore_pip_index, restore_user_env,
-};
-use crate::env::winget::{default_winget_settings_path, restore_winget_downloader};
-use crate::env::wininet::restore_pac_url;
+use crate::env::user_env::{restore_goproxy, restore_npm_registry, restore_pip_index};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -105,16 +102,15 @@ pub fn restore_snapshot(snapshot: &mut EnvStateSnapshot, path: &Path) -> Result<
 }
 
 pub(crate) fn restore_entry(entry: &TakeoverEntry) -> Result<bool> {
+    if let Some(result) = platform::restore(entry) {
+        return result;
+    }
     match entry.key.as_str() {
         "git:http.https://github.com.proxy" => restore_git_github_proxy(entry),
-        "wininet:AutoConfigURL" => restore_pac_url(entry),
-        "winget:network.downloader" => {
-            restore_winget_downloader(&default_winget_settings_path(), entry)
-        }
         "npm:registry" => restore_npm_registry(entry),
         "pip:global.index-url" => restore_pip_index(entry),
         "go:GOPROXY" => restore_goproxy(entry),
-        k if k.starts_with("env:") => restore_user_env(entry),
+        k if k.starts_with("env:") => platform::restore_user_env(entry),
         k => anyhow::bail!("unknown takeover key {k}"),
     }
 }
@@ -134,7 +130,19 @@ pub fn is_process_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn is_process_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // kill(pid, 0) checks existence without sending a signal; EPERM also means alive.
+    unsafe {
+        libc::kill(pid as i32, 0) == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
 }

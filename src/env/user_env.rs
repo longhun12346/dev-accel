@@ -31,8 +31,8 @@ pub fn get_user_env(name: &str) -> Result<Option<String>> {
 }
 
 #[cfg(not(windows))]
-pub fn get_user_env(_name: &str) -> Result<Option<String>> {
-    Ok(None)
+pub fn get_user_env(name: &str) -> Result<Option<String>> {
+    crate::env::platform::get_user_env(name)
 }
 
 /// 写入当前用户环境变量并广播 `WM_SETTINGCHANGE`
@@ -55,11 +55,7 @@ pub fn apply_user_env(name: &str, value: &str) -> Result<TakeoverEntry> {
 
 #[cfg(not(windows))]
 pub fn apply_user_env(name: &str, value: &str) -> Result<TakeoverEntry> {
-    Ok(TakeoverEntry {
-        key: format!("env:{name}"),
-        original_value: None,
-        applied_value: value.to_string(),
-    })
+    crate::env::platform::apply_user_env(name, value)
 }
 
 /// 安全还原当前用户环境变量
@@ -88,8 +84,8 @@ pub fn restore_user_env(entry: &TakeoverEntry) -> Result<bool> {
 }
 
 #[cfg(not(windows))]
-pub fn restore_user_env(_entry: &TakeoverEntry) -> Result<bool> {
-    Ok(false)
+pub fn restore_user_env(entry: &TakeoverEntry) -> Result<bool> {
+    crate::env::platform::restore_user_env(entry)
 }
 
 #[cfg(windows)]
@@ -112,11 +108,24 @@ fn broadcast_env_change() {
     }
 }
 
+fn npm_command() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = silent_command("cmd");
+        cmd.args(["/C", "npm"]);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        silent_command("npm")
+    }
+}
+
 /// === npm (原生 CLI: npm config) ===
 pub fn apply_npm_registry(mirror_url: &str) -> Result<TakeoverEntry> {
     let original = get_npm_registry()?;
-    let status = silent_command("cmd")
-        .args(["/C", "npm", "config", "set", "registry", mirror_url])
+    let status = npm_command()
+        .args(["config", "set", "registry", mirror_url])
         .status()?;
     if !status.success() {
         anyhow::bail!("npm config set registry 失败（请确认已安装 npm）");
@@ -134,11 +143,11 @@ pub fn restore_npm_registry(entry: &TakeoverEntry) -> Result<bool> {
         return Ok(false);
     }
     let status = match &entry.original_value {
-        Some(orig) => silent_command("cmd")
-            .args(["/C", "npm", "config", "set", "registry", orig])
+        Some(orig) => npm_command()
+            .args(["config", "set", "registry", orig])
             .status()?,
-        None => silent_command("cmd")
-            .args(["/C", "npm", "config", "delete", "registry"])
+        None => npm_command()
+            .args(["config", "delete", "registry"])
             .status()?,
     };
     anyhow::ensure!(status.success(), "npm 配置还原失败 ({status})");
@@ -146,9 +155,7 @@ pub fn restore_npm_registry(entry: &TakeoverEntry) -> Result<bool> {
 }
 
 fn get_npm_registry() -> Result<Option<String>> {
-    let out = silent_command("cmd")
-        .args(["/C", "npm", "config", "get", "registry"])
-        .output()?;
+    let out = npm_command().args(["config", "get", "registry"]).output()?;
     if !out.status.success() {
         anyhow::bail!("npm 配置读取失败 ({})", out.status);
     }

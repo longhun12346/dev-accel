@@ -86,18 +86,12 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     use std::io::Write;
-    let tmp = path.with_extension(format!("{:016x}.tmp", rand::random::<u64>()));
-    let mut file = std::fs::File::create_new(&tmp)?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-    })();
-    if let Err(err) = result {
-        let _ = std::fs::remove_file(tmp);
-        return Err(err.into());
-    }
+    // Same filesystem for atomic replacement. On Unix the temporary inode
+    // starts private (0600), including when it holds a key or dashboard token.
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
     Ok(())
 }
 

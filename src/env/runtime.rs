@@ -11,10 +11,16 @@ pub struct RuntimeInfo {
 }
 
 pub fn default_app_data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("dev-accel")
+    if let Some(path) = std::env::var_os("DEV_ACCEL_HOME") {
+        return PathBuf::from(path);
+    }
+    #[cfg(windows)]
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(base).join("dev-accel");
+    }
+    directories::BaseDirs::new()
+        .map(|dirs| dirs.data_local_dir().join("dev-accel"))
+        .unwrap_or_else(|| std::env::temp_dir().join("dev-accel"))
 }
 
 pub fn default_runtime_path() -> PathBuf {

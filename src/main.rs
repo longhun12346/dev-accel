@@ -24,11 +24,7 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 #[derive(Parser)]
-#[command(
-    name = "dev-accel",
-    version,
-    about = "面向 Windows 开发者的常驻型本地智能加速网关"
-)]
+#[command(name = "dev-accel", version, about = "开发者常驻型本地智能加速网关")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -56,7 +52,7 @@ enum Commands {
         /// 监听端口（仅绑定 127.0.0.1）
         #[arg(long, default_value_t = 18080)]
         port: u16,
-        /// 禁用 Windows 系统托盘图标（适合纯命令行/自动化测试）
+        /// 禁用托盘或菜单栏图标（适合纯命令行/自动化测试）
         #[arg(long)]
         no_tray: bool,
         /// 静默常驻托盘启动，不自动打开浏览器（用于开机自启）
@@ -77,8 +73,7 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     // Release 无黑框模式下，若用户从命令行传入子命令（如 probe / doctor / restore），自动附加到父控制台输出
     #[cfg(all(windows, not(debug_assertions)))]
     if std::env::args().len() > 1 {
@@ -95,6 +90,20 @@ async fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    #[cfg(target_os = "macos")]
+    if matches!(
+        &cli.command,
+        None | Some(Commands::Serve { no_tray: false, .. })
+    ) {
+        return dev_accel::ui::macos::run(&runtime, run_cli(cli));
+    }
+    runtime.block_on(run_cli(cli))
+}
+
+async fn run_cli(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Commands::Probe { cap }) => run_probe(cap).await?,
         Some(Commands::Serve {
@@ -160,6 +169,9 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
     let nodes = load_merged_nodes(default_nodes());
     let scheduler = Arc::new(Scheduler::new(nodes, prober));
 
+    // Reserve the endpoint before publishing a dashboard URL or changing PAC.
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let port = listener.local_addr()?.port();
     let server = Arc::new(GatewayServer::new(Arc::clone(&scheduler), port)?);
     let token = server.api_token().to_string();
     let ui_url = format!("http://127.0.0.1:{port}/ui?token={token}");
@@ -216,12 +228,7 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
             tokio::runtime::Handle::current(),
         );
         if !silent {
-            // 稍微等待 150ms 确保本地端口监听就绪后立即打开 Web 控制台
-            let url_to_open = ui_url.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                open_in_browser(&url_to_open);
-            });
+            open_in_browser(&ui_url);
         }
     }
 
@@ -235,16 +242,33 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
     let env_mgr = server.env_manager();
     let runtime_path_for_exit = runtime_path.clone();
     tokio::select! {
-        res = server.run() => {
+        res = server.run_on(listener) => {
             let _ = std::fs::remove_file(&runtime_path_for_exit);
             res
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = shutdown_signal() => {
             println!("\n收到退出信号，正在安全还原系统接管配置...");
             let result = env_mgr.restore_on_exit().await;
             let _ = std::fs::remove_file(&runtime_path_for_exit);
             result
         }
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(target_os = "macos")]
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {},
+        _ = dev_accel::ui::macos::shutdown_requested() => {},
+        _ = async {
+            if let Ok(mut signal) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                signal.recv().await;
+            } else { std::future::pending::<()>().await; }
+        } => {},
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

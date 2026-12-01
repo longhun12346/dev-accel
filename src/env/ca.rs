@@ -65,7 +65,10 @@ impl LocalCaBundle {
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join("root-ca.crt"), &self.root_cert_pem)?;
         std::fs::write(dir.join("intermediate-ca.crt"), &self.intermediate_cert_pem)?;
-        std::fs::write(dir.join("intermediate-ca.key"), &self.intermediate_key_pem)?;
+        crate::env::state::atomic_write(
+            &dir.join("intermediate-ca.key"),
+            self.intermediate_key_pem.as_bytes(),
+        )?;
         Ok(())
     }
 

@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use crate::env::runtime::silent_command;
 use crate::env::state::TakeoverEntry;
 use anyhow::Result;
@@ -77,7 +78,7 @@ pub fn get_pac_url() -> Result<Option<String>> {
 
 #[cfg(not(windows))]
 pub fn get_pac_url() -> Result<Option<String>> {
-    Ok(None)
+    crate::env::platform::proxy_url()
 }
 
 /// 检测系统是否开启了全局代理（如 Clash/v2ray）
@@ -96,7 +97,7 @@ pub fn is_global_proxy_enabled() -> bool {
 
 #[cfg(not(windows))]
 pub fn is_global_proxy_enabled() -> bool {
-    false
+    crate::env::platform::global_proxy_enabled()
 }
 
 /// 接管 Windows WinINET PAC (`AutoConfigURL`)，并广播刷新
@@ -118,12 +119,8 @@ pub fn apply_pac_url(pac_url: &str) -> Result<TakeoverEntry> {
 }
 
 #[cfg(not(windows))]
-pub fn apply_pac_url(pac_url: &str) -> Result<TakeoverEntry> {
-    Ok(TakeoverEntry {
-        key: "wininet:AutoConfigURL".to_string(),
-        original_value: None,
-        applied_value: pac_url.to_string(),
-    })
+pub fn apply_pac_url(_pac_url: &str) -> Result<TakeoverEntry> {
+    anyhow::bail!("Use platform::apply_github for per-service proxy configuration")
 }
 
 /// 安全还原 Windows WinINET PAC（仅当当前值仍等于本程序写入值时才还原）
@@ -149,8 +146,12 @@ pub fn restore_pac_url(entry: &TakeoverEntry) -> Result<bool> {
 }
 
 #[cfg(not(windows))]
-pub fn restore_pac_url(_entry: &TakeoverEntry) -> Result<bool> {
-    Ok(false)
+pub fn restore_pac_url(entry: &TakeoverEntry) -> Result<bool> {
+    crate::env::platform::restore(entry).unwrap_or_else(|| {
+        Err(anyhow::anyhow!(
+            "Windows PAC entry cannot be restored on this platform"
+        ))
+    })
 }
 
 /// 检测本地 Root CA 是否已被当前用户受信任根存储信任
@@ -168,7 +169,7 @@ pub fn is_user_root_ca_installed() -> bool {
 
 #[cfg(not(windows))]
 pub fn is_user_root_ca_installed() -> bool {
-    false
+    crate::env::platform::is_ca_installed()
 }
 
 /// 将本地 Root CA 安装到当前用户（CurrentUser\Root）受信任根证书存储（无需管理员权限）
@@ -189,8 +190,8 @@ pub fn install_user_root_ca(root_cert_path: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn install_user_root_ca(_root_cert_path: &Path) -> Result<()> {
-    Ok(())
+pub fn install_user_root_ca(root_cert_path: &Path) -> Result<()> {
+    crate::env::platform::install_ca(root_cert_path)
 }
 
 /// 从当前用户受信任根证书存储卸载本地 Root CA
@@ -207,7 +208,7 @@ pub fn uninstall_user_root_ca() -> Result<()> {
 
 #[cfg(not(windows))]
 pub fn uninstall_user_root_ca() -> Result<()> {
-    Ok(())
+    crate::env::platform::uninstall_ca()
 }
 
 #[cfg(all(test, windows))]
