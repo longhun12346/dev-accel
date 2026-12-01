@@ -19,7 +19,7 @@ pub fn run_doctor() -> Result<()> {
             let ver = String::from_utf8_lossy(&o.stdout).trim().to_string();
             println!("[OK]   Git 已安装: {ver}");
             let ssl_backend = get_global_git_config("http.sslbackend")?
-                .unwrap_or_else(|| "system-default (schannel on Windows)".into());
+                .unwrap_or_else(|| "Git 默认 TLS 后端".into());
             let gh_proxy = get_global_git_config("http.https://github.com.proxy")?
                 .unwrap_or_else(|| "<未设置>".into());
             println!("       - http.sslbackend:              {ssl_backend}");

@@ -63,7 +63,7 @@ pub fn run_watchdog_loop(target_pid: u32, state_path: &Path) -> Result<()> {
                 target_pid,
                 "main process exited unexpectedly, restoring env snapshot"
             );
-            restore_snapshot(&mut snapshot, state_path)?;
+            restore_unattended(&mut snapshot, state_path)?;
         }
     }
     let runtime_path = default_runtime_path();
@@ -100,11 +100,21 @@ fn wait_for_process_exit(pid: u32) {
 pub fn restore_snapshot(snapshot: &mut EnvStateSnapshot, path: &Path) -> Result<()> {
     snapshot.restore_selected(path, |_| true, restore_entry)
 }
+pub fn restore_unattended(snapshot: &mut EnvStateSnapshot, path: &Path) -> Result<()> {
+    snapshot.restore_selected(
+        path,
+        |_| true,
+        |entry| platform::restore_unattended(entry).unwrap_or_else(|| restore_tool_entry(entry)),
+    )
+}
 
 pub(crate) fn restore_entry(entry: &TakeoverEntry) -> Result<bool> {
     if let Some(result) = platform::restore(entry) {
         return result;
     }
+    restore_tool_entry(entry)
+}
+fn restore_tool_entry(entry: &TakeoverEntry) -> Result<bool> {
     match entry.key.as_str() {
         "git:http.https://github.com.proxy" => restore_git_github_proxy(entry),
         "npm:registry" => restore_npm_registry(entry),

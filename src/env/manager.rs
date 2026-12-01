@@ -6,7 +6,7 @@ use crate::env::platform::{
     is_ca_installed as is_user_root_ca_installed, proxy_url as get_pac_url,
     uninstall_ca as uninstall_user_root_ca,
 };
-use crate::env::platform::{apply_user_env, is_autostart_enabled, set_autostart};
+use crate::env::platform::{is_autostart_enabled, set_autostart, takeover_env};
 use crate::env::runtime::default_app_data_dir;
 use crate::env::state::{EnvStateSnapshot, TakeoverEntry};
 use crate::env::user_env::{apply_goproxy, apply_npm_registry, apply_pip_index};
@@ -204,7 +204,10 @@ impl EnvManager {
         let cfg = UserConfig::load_or_default(&default_config_path());
         if is_user_root_ca_installed() {
             if cfg.github_accel {
-                let _ = self.set_github_accel(true).await;
+                let mut snapshot = self.snapshot.lock().await;
+                if let Err(error) = platform::resume_github(&mut snapshot, self.port) {
+                    tracing::warn!(%error, "请从面板重新开启 GitHub 下载加速");
+                }
             }
             if cfg.git_accel {
                 let _ = self.set_git_accel(true).await;
@@ -238,9 +241,7 @@ impl EnvManager {
     /// 开关 GitHub & winget 加速（联动 WinINET PAC + winget `wininet`）
     pub async fn set_github_accel(&self, enabled: bool) -> Result<()> {
         if enabled && !is_user_root_ca_installed() {
-            anyhow::bail!(
-                "请先安装受限本地根证书，再开启 GitHub & winget 加速（避免 HTTPS 证书错误）"
-            );
+            anyhow::bail!("请先安装受限本地根证书，再开启 GitHub 下载加速");
         }
         let mut snap = self.snapshot.lock().await;
         if enabled {
@@ -336,19 +337,15 @@ impl EnvManager {
                         snap.entries.push(pip_entry);
                         snap.persist(&default_state_path())?;
                     }
-                    snap.entries.push(apply_user_env("UV_DEFAULT_INDEX", url)?);
+                    takeover_env(&mut snap, "UV_DEFAULT_INDEX", url)?;
                 }
                 "go" => snap.entries.push(apply_goproxy(url)?),
-                "hf" => snap.entries.push(apply_user_env("HF_ENDPOINT", url)?),
+                "hf" => takeover_env(&mut snap, "HF_ENDPOINT", url)?,
                 "rustup" => {
                     let base = url.trim_end_matches('/');
-                    snap.entries
-                        .push(apply_user_env("RUSTUP_DIST_SERVER", base)?);
+                    takeover_env(&mut snap, "RUSTUP_DIST_SERVER", base)?;
                     snap.persist(&default_state_path())?;
-                    snap.entries.push(apply_user_env(
-                        "RUSTUP_UPDATE_ROOT",
-                        &format!("{base}/rustup"),
-                    )?);
+                    takeover_env(&mut snap, "RUSTUP_UPDATE_ROOT", &format!("{base}/rustup"))?;
                 }
                 _ => unreachable!(),
             }

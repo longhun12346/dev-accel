@@ -162,7 +162,8 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
             stale_pid = stale.pid,
             "found stale state snapshot, restoring"
         );
-        restore_snapshot(&mut stale, &state_path)?;
+        dev_accel::env::watchdog::restore_unattended(&mut stale, &state_path)
+            .map_err(|e| anyhow::anyhow!("{e}。请在登录会话运行 dev-accel restore 后重试。"))?;
     }
 
     let prober = Prober::new(Duration::from_secs(8))?;

@@ -1,6 +1,6 @@
 # dev-accel
 
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows)](https://github.com)
+[![CI](https://github.com/longhun12346/dev-accel/actions/workflows/ci.yml/badge.svg)](https://github.com/longhun12346/dev-accel/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)](Cargo.toml)
 
@@ -39,7 +39,7 @@
 
 ### 环境要求
 - Windows 10/11
-- macOS 13 或更高版本
+- macOS（Apple Silicon 和 Intel，CI 使用 macOS 15）
 - Rust 工具链（`rustc` / `cargo`）
 
 ### 构建与运行
@@ -60,7 +60,13 @@ cargo run -- doctor
 cargo run -- restore
 ```
 
-macOS 的 PAC 设置使用 Apple SystemConfiguration API，首次修改网络设置时会出现系统授权提示。用户环境变量会写入应用数据目录下的 `env.sh`，需要在新终端中手动执行 `source`。LaunchAgent 文件会在下一次登录时生效，应用不会修改 shell 配置文件。
+### macOS 使用说明
+
+- 将可执行文件放在固定位置后运行 `dev-accel serve`。菜单栏提供打开控制台、测速、还原和退出。登录自启动使用用户 LaunchAgent，在下次登录时启动该路径的程序。
+- 在已登录的桌面会话中，从控制台安装用户钥匙串根证书，再开启 GitHub 下载。macOS 可能要求授权修改当前网络位置中已启用服务的 PAC。授权失败时按控制台提示重试。如果异常退出后仍有快照，在登录会话执行 `dev-accel restore`。
+- 开启 HF、rustup 或 uv 镜像后，新启动的 GUI 应用可读取 `launchctl` 环境。终端执行 `source "$HOME/Library/Application Support/dev-accel/env.sh"` 加载当前选项。已打开的终端保留其原有环境，关闭开关后请新开终端。自定义 `DEV_ACCEL_HOME` 时请使用该目录下的 `env.sh`。
+- 使用独立 CA 包的 Git 发行版可在开启 Git 代理后按单次命令指定证书，例如 `git -c "http.https://github.com.sslCAInfo=$HOME/Library/Application Support/dev-accel/ca/root-ca.crt" ls-remote https://github.com/git/git HEAD`。保持 TLS 校验开启。
+- macOS 发布包为按架构区分的命令行二进制压缩包。当前工作流未配置 Developer ID 签名或公证。
 
 ### 本地网关接口（默认 `127.0.0.1:18080`）
 

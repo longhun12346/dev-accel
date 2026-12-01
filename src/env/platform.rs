@@ -68,6 +68,28 @@ pub fn get_user_env(name: &str) -> Result<Option<String>> {
 pub fn apply_user_env(name: &str, value: &str) -> Result<TakeoverEntry> {
     backend::apply_user_env(name, value)
 }
+pub(super) fn takeover_env(snapshot: &mut EnvStateSnapshot, name: &str, value: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    backend::apply_env(name, value, |entry| {
+        snapshot.entries.push(entry.clone());
+        snapshot.persist(&super::watchdog::default_state_path())
+    })?;
+    #[cfg(not(target_os = "macos"))]
+    snapshot.entries.push(apply_user_env(name, value)?);
+    Ok(())
+}
+pub(super) fn resume_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    return backend::apply_pac(snapshot, port, false);
+    #[cfg(not(target_os = "macos"))]
+    apply_github(snapshot, port)
+}
+pub(super) fn restore_unattended(entry: &TakeoverEntry) -> Option<Result<bool>> {
+    #[cfg(target_os = "macos")]
+    return backend::restore_pac(entry, false);
+    #[cfg(not(target_os = "macos"))]
+    restore(entry)
+}
 pub fn restore_user_env(entry: &TakeoverEntry) -> Result<bool> {
     backend::restore_user_env(entry)
 }

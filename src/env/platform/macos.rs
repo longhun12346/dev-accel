@@ -42,7 +42,9 @@ pub fn capabilities() -> Capabilities {
 }
 
 fn root_cert(path: &Path) -> Result<SecCertificate> {
-    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+    parse_cert(std::io::BufReader::new(std::fs::File::open(path)?))
+}
+fn parse_cert(mut file: impl std::io::BufRead) -> Result<SecCertificate> {
     let der = rustls_pemfile::certs(&mut file)
         .next()
         .transpose()?
@@ -111,7 +113,7 @@ struct NetworkSession {
     authorization: security_framework_sys::authorization::AuthorizationRef,
 }
 impl NetworkSession {
-    fn open(write: bool) -> Result<Self> {
+    fn open(write: bool, interactive: bool) -> Result<Self> {
         let mut authorization = ptr::null_mut();
         if write {
             use security_framework::authorization::{AuthorizationItemSetBuilder, Flags};
@@ -119,11 +121,16 @@ impl NetworkSession {
                 .add_right("system.preferences.network")?
                 .build();
             // SAFETY: rights storage and output pointer live through the call.
+            let flags = if interactive {
+                Flags::EXTEND_RIGHTS | Flags::INTERACTION_ALLOWED
+            } else {
+                Flags::EXTEND_RIGHTS
+            };
             let status = unsafe {
                 security_framework_sys::authorization::AuthorizationCreate(
                     &rights.set,
                     ptr::null(),
-                    (Flags::INTERACTION_ALLOWED | Flags::EXTEND_RIGHTS).bits(),
+                    flags.bits(),
                     &mut authorization,
                 )
             };
@@ -147,20 +154,38 @@ impl NetworkSession {
             }
             anyhow::bail!("无法访问 macOS 网络配置");
         }
-        Ok(Self {
+        let session = Self {
             preferences: unsafe { SCPreferences::wrap_under_create_rule(raw) },
             authorization,
-        })
+        };
+        if write {
+            ensure!(
+                unsafe { prefs::SCPreferencesLock(raw, 0) } != 0,
+                "网络设置正在被其他进程修改，请重试"
+            );
+        }
+        Ok(session)
     }
     fn services(&self) -> Vec<String> {
-        SCNetworkService::get_services(&self.preferences)
+        use core_foundation::array::CFArray;
+        use system_configuration::network_configuration::SCNetworkSet;
+        let raw = unsafe { net::SCNetworkSetCopyCurrent(self.preferences.as_concrete_TypeRef()) };
+        if raw.is_null() {
+            return vec![];
+        }
+        let location = unsafe { SCNetworkSet::wrap_under_create_rule(raw) };
+        let raw = unsafe { net::SCNetworkSetCopyServices(location.as_concrete_TypeRef()) };
+        if raw.is_null() {
+            return vec![];
+        }
+        unsafe { CFArray::<SCNetworkService>::wrap_under_create_rule(raw) }
             .iter()
             // system-configuration 0.8.0's enabled() inverts Apple's Boolean.
             .filter(|s| unsafe { net::SCNetworkServiceGetEnabled(s.as_concrete_TypeRef()) != 0 })
             .filter_map(|s| s.id().map(|id| id.to_string()))
             .collect()
     }
-    fn protocol(&self, id: &str) -> Result<CFType> {
+    fn protocol(&self, id: &str) -> Option<CFType> {
         let id = CFString::new(id);
         // SAFETY: preference session owns configuration; copy results are retained and released.
         let raw = unsafe {
@@ -169,7 +194,9 @@ impl NetworkSession {
                 id.as_concrete_TypeRef(),
             )
         };
-        ensure!(!raw.is_null(), "network service removed");
+        if raw.is_null() {
+            return None;
+        }
         let service = unsafe { SCNetworkService::wrap_under_create_rule(raw) };
         let kind = CFString::new("Proxies");
         let protocol = unsafe {
@@ -178,8 +205,7 @@ impl NetworkSession {
                 kind.as_concrete_TypeRef(),
             )
         };
-        ensure!(!protocol.is_null(), "service has no proxy protocol");
-        Ok(unsafe { CFType::wrap_under_create_rule(protocol.cast()) })
+        (!protocol.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(protocol.cast()) })
     }
     fn config(&self, protocol: &CFType) -> Result<Value> {
         let raw = unsafe { net::SCNetworkProtocolGetConfiguration(protocol.as_CFTypeRef().cast()) };
@@ -246,15 +272,26 @@ pub fn github_key(key: &str) -> bool {
     key.starts_with("macos:pac:")
 }
 pub fn apply_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
-    let session = NetworkSession::open(true)?;
-    let services = session.services();
-    ensure!(!services.is_empty(), "没有可用的网络服务");
-    for id in services {
+    apply_pac(snapshot, port, true)
+}
+pub(super) fn apply_pac(
+    snapshot: &mut EnvStateSnapshot,
+    port: u16,
+    interactive: bool,
+) -> Result<()> {
+    let session = NetworkSession::open(true, interactive)?;
+    let mut entries = Vec::new();
+    for id in session.services() {
         let key = format!("macos:pac:{id}");
+        let Some(protocol) = session.protocol(&id) else {
+            continue;
+        };
+        if unsafe { net::SCNetworkProtocolGetEnabled(protocol.as_CFTypeRef().cast()) } == 0 {
+            continue;
+        }
         if snapshot.entries.iter().any(|e| e.key == key) {
             continue;
         }
-        let protocol = session.protocol(&id)?;
         let mut config = session.config(&protocol)?;
         let before = serde_json::to_string(&pac_fields(&config)?)?;
         let dictionary = config
@@ -270,25 +307,38 @@ pub fn apply_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
             original_value: Some(before),
             applied_value: serde_json::to_string(&pac_fields(&config)?)?,
         };
-        // Persist before applying privileged changes, including partially completed sessions.
-        snapshot.entries.push(entry);
-        snapshot.persist(&default_state_path())?;
         session.set_config(&protocol, &config)?;
-        session.commit()?;
+        entries.push(entry);
     }
-    Ok(())
+    if entries.is_empty() {
+        ensure!(
+            snapshot.entries.iter().any(|e| github_key(&e.key)),
+            "没有已启用代理协议的网络服务"
+        );
+        return Ok(());
+    }
+    snapshot.entries.extend(entries);
+    snapshot.persist(&default_state_path())?;
+    session.commit()
 }
 pub fn restore(entry: &TakeoverEntry) -> Option<Result<bool>> {
+    restore_pac(entry, true)
+}
+pub(super) fn restore_pac(entry: &TakeoverEntry, interactive: bool) -> Option<Result<bool>> {
     entry.key.strip_prefix("macos:pac:").map(|id| {
         (|| {
-            let session = NetworkSession::open(false)?;
-            let protocol = session.protocol(id)?;
+            let session = NetworkSession::open(false, false)?;
+            let Some(protocol) = session.protocol(id) else {
+                return Ok(false);
+            };
             let config = session.config(&protocol)?;
             if !entry.can_safely_restore(Some(&serde_json::to_string(&pac_fields(&config)?)?)) {
                 return Ok(false);
             }
-            let session = NetworkSession::open(true)?;
-            let protocol = session.protocol(id)?;
+            let session = NetworkSession::open(true, interactive)?;
+            let Some(protocol) = session.protocol(id) else {
+                return Ok(false);
+            };
             let mut config = session.config(&protocol)?;
             if !entry.can_safely_restore(Some(&serde_json::to_string(&pac_fields(&config)?)?)) {
                 return Ok(false);
@@ -305,7 +355,11 @@ pub fn restore(entry: &TakeoverEntry) -> Option<Result<bool>> {
             for key in PAC_KEYS {
                 dictionary.remove(key);
             }
-            dictionary.extend(original);
+            dictionary.extend(
+                original
+                    .into_iter()
+                    .filter(|(key, _)| PAC_KEYS.contains(&key.as_str())),
+            );
             session.set_config(&protocol, &config)?;
             session.commit()?;
             Ok(true)
@@ -313,11 +367,15 @@ pub fn restore(entry: &TakeoverEntry) -> Option<Result<bool>> {
     })
 }
 pub fn proxy_url() -> Result<Option<String>> {
-    let session = NetworkSession::open(false)?;
+    let session = NetworkSession::open(false, false)?;
     for id in session.services() {
-        let config = session.config(&session.protocol(&id)?)?;
+        let Some(protocol) = session.protocol(&id) else {
+            continue;
+        };
+        let config = session.config(&protocol)?;
         if let Some(url) = config
             .as_dictionary()
+            .filter(|d| d.get(PAC_KEYS[0]).and_then(Value::as_signed_integer) == Some(1))
             .and_then(|d| d.get(PAC_KEYS[1]))
             .and_then(Value::as_string)
         {
@@ -327,14 +385,13 @@ pub fn proxy_url() -> Result<Option<String>> {
     Ok(None)
 }
 pub fn global_proxy_enabled() -> bool {
-    let Ok(session) = NetworkSession::open(false) else {
+    let Ok(session) = NetworkSession::open(false, false) else {
         return false;
     };
     session.services().iter().any(|id| {
         session
             .protocol(id)
-            .and_then(|p| session.config(&p))
-            .ok()
+            .and_then(|p| session.config(&p).ok())
             .and_then(|c| c.as_dictionary().cloned())
             .is_some_and(|d| {
                 ["HTTPEnable", "HTTPSEnable", "SOCKSEnable"]
@@ -396,92 +453,129 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
     Ok(())
 }
 
-fn env_path() -> PathBuf {
-    default_app_data_dir().join("environment.json")
-}
-fn environment() -> Result<BTreeMap<String, String>> {
-    match std::fs::read(env_path()) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-        Err(e) => Err(e.into()),
-    }
-}
+const MANAGED_ENV: [&str; 4] = [
+    "HF_ENDPOINT",
+    "RUSTUP_DIST_SERVER",
+    "RUSTUP_UPDATE_ROOT",
+    "UV_DEFAULT_INDEX",
+];
+
 fn allowed_env(name: &str) -> Result<()> {
     ensure!(
-        matches!(
-            name,
-            "HF_ENDPOINT" | "RUSTUP_DIST_SERVER" | "RUSTUP_UPDATE_ROOT" | "UV_DEFAULT_INDEX"
-        ),
+        MANAGED_ENV.contains(&name),
         "unsupported managed environment variable"
     );
     Ok(())
 }
-fn launchctl(args: &[&str]) -> Result<String> {
-    let output = silent_command("/bin/launchctl").args(args).output()?;
+
+fn shell_export(name: &str, value: &str) -> Result<String> {
+    allowed_env(name)?;
+    ensure!(
+        !value.chars().any(char::is_control),
+        "invalid environment variable value"
+    );
+    Ok(format!("export {name}={}\n", shlex::try_quote(value)?))
+}
+
+// Each variable has its own file so reverting one never rewrites another.
+fn prepare_shell(dir: &Path) -> Result<()> {
+    let mut loader =
+        String::from("# Generated by dev-accel. Source this file to load active overrides.\n");
+    for name in MANAGED_ENV {
+        let path = dir.join("env.d").join(name);
+        let path = shlex::try_quote(path.to_str().context("non-UTF-8 environment path")?)?;
+        loader.push_str(&format!("if [ -f {path} ]; then . {path}; fi\n"));
+    }
+    let path = dir.join("env.sh");
+    match std::fs::read(&path) {
+        Ok(bytes) => ensure!(bytes == loader.as_bytes(), "现有 env.sh 已修改，拒绝覆盖"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            atomic_write(&path, loader.as_bytes())?
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+fn launchctl(args: &[&str]) -> Result<std::process::Output> {
+    Ok(silent_command("/bin/launchctl").args(args).output()?)
+}
+fn change_launch_env(name: &str, value: Option<&str>) -> Result<()> {
+    let output = match value {
+        Some(value) => launchctl(&["setenv", name, value])?,
+        None => launchctl(&["unsetenv", name])?,
+    };
     ensure!(
         output.status.success(),
-        "launchctl failed ({})",
+        "launchctl: {} ({})",
+        String::from_utf8_lossy(&output.stderr).trim(),
         output.status
     );
-    Ok(String::from_utf8(output.stdout)?
-        .trim_end_matches('\n')
-        .into())
+    Ok(())
 }
 pub fn get_user_env(name: &str) -> Result<Option<String>> {
     allowed_env(name)?;
-    let value = launchctl(&["getenv", name])?;
-    Ok((!value.is_empty()).then_some(value))
-}
-fn write_environment(values: &BTreeMap<String, String>) -> Result<()> {
-    let mut text =
-        String::from("# Managed by dev-accel; source this file in new terminal sessions.\n");
-    for (key, value) in values {
-        text.push_str(&format!("export {key}={}\n", shlex::try_quote(value)?));
+    let output = launchctl(&["getenv", name])?;
+    if output.status.code() == Some(1) && output.stderr.is_empty() && output.stdout.is_empty() {
+        return Ok(None);
     }
-    atomic_write(&env_path(), &serde_json::to_vec_pretty(values)?)?;
-    atomic_write(&default_app_data_dir().join("env.sh"), text.as_bytes())
+    ensure!(
+        output.status.success(),
+        "launchctl getenv failed ({})",
+        output.status
+    );
+    if output.stdout.is_empty() {
+        return Ok(None);
+    }
+    let value = String::from_utf8(output.stdout)?;
+    Ok(Some(value.strip_suffix('\n').unwrap_or(&value).into()))
 }
 pub fn apply_user_env(name: &str, value: &str) -> Result<TakeoverEntry> {
-    allowed_env(name)?;
+    apply_env(name, value, |_| Ok(()))
+}
+pub(super) fn apply_env(
+    name: &str,
+    value: &str,
+    journal: impl FnOnce(&TakeoverEntry) -> Result<()>,
+) -> Result<TakeoverEntry> {
+    let text = shell_export(name, value)?;
     let original = get_user_env(name)?;
+    let dir = default_app_data_dir();
+    prepare_shell(&dir)?;
+    let path = dir.join("env.d").join(name);
+    ensure!(
+        !path.try_exists()?,
+        "环境覆盖文件已存在，拒绝覆盖 {}",
+        path.display()
+    );
     let entry = TakeoverEntry {
         key: format!("env:{name}"),
         original_value: original,
         applied_value: value.into(),
     };
-    launchctl(&["setenv", name, value])?;
-    let mut values = environment()?;
-    values.insert(name.into(), value.into());
-    if let Err(e) = write_environment(&values) {
-        match &entry.original_value {
-            Some(old) => {
-                launchctl(&["setenv", name, old])?;
-            }
-            None => {
-                launchctl(&["unsetenv", name])?;
-            }
-        }
-        return Err(e);
+    journal(&entry)?;
+    atomic_write(&path, text.as_bytes())?;
+    if let Err(error) = change_launch_env(name, Some(value)) {
+        std::fs::remove_file(path)?;
+        return Err(error);
     }
     Ok(entry)
 }
 pub fn restore_user_env(entry: &TakeoverEntry) -> Result<bool> {
     let name = entry.key.strip_prefix("env:").context("invalid env key")?;
-    if !entry.can_safely_restore(get_user_env(name)?.as_deref()) {
-        return Ok(false);
+    let managed = shell_export(name, &entry.applied_value)?;
+    let path = default_app_data_dir().join("env.d").join(name);
+    // Reconcile the shell export and launchd independently, including partial writes.
+    match std::fs::read(&path) {
+        Ok(bytes) if bytes == managed.as_bytes() => std::fs::remove_file(&path)?,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
-    match &entry.original_value {
-        Some(old) => {
-            launchctl(&["setenv", name, old])?;
-        }
-        None => {
-            launchctl(&["unsetenv", name])?;
-        }
+    if entry.can_safely_restore(get_user_env(name)?.as_deref()) {
+        change_launch_env(name, entry.original_value.as_deref())?;
+        return Ok(true);
     }
-    let mut values = environment()?;
-    values.remove(name);
-    write_environment(&values)?;
-    Ok(true)
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -497,5 +591,56 @@ mod tests {
         let mut bytes = Vec::new();
         plist::to_writer_xml(&mut bytes, &agent).unwrap();
         assert_eq!(plist::from_bytes::<LaunchAgent>(&bytes).unwrap(), agent);
+    }
+
+    #[test]
+    fn generated_chain_validates_with_apple_tls_policy() {
+        use security_framework::{
+            policy::{SecPolicy, SslProtocolSide},
+            trust::SecTrust,
+        };
+        let ca = crate::env::ca::LocalCaBundle::generate().unwrap();
+        let (leaf, _) = ca.issue_leaf_for_host("github.com").unwrap();
+        let chain = [
+            parse_cert(leaf.as_bytes()).unwrap(),
+            parse_cert(ca.intermediate_cert_pem.as_bytes()).unwrap(),
+        ];
+        let root = parse_cert(ca.root_cert_pem.as_bytes()).unwrap();
+        for (host, expected) in [("github.com", true), ("example.org", false)] {
+            let policy = SecPolicy::create_ssl(SslProtocolSide::SERVER, Some(host));
+            let mut trust = SecTrust::create_with_certificates(&chain, &[policy]).unwrap();
+            trust
+                .set_anchor_certificates(std::slice::from_ref(&root))
+                .unwrap();
+            trust.set_trust_anchor_certificates_only(true).unwrap();
+            trust.set_network_fetch_allowed(false).unwrap();
+            let result = trust.evaluate_with_error();
+            assert_eq!(result.is_ok(), expected, "{host}: {result:?}");
+        }
+    }
+    #[test]
+    fn shell_loader_preserves_paths_and_user_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("A &' B");
+        prepare_shell(&dir).unwrap();
+        let variable = dir.join("env.d/HF_ENDPOINT");
+        let value = "https://example.org/?a='b'&c=$(false)";
+        atomic_write(
+            &variable,
+            shell_export("HF_ENDPOINT", value).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let script = dir.join("env.sh");
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", ". \"$1\" && printf '%s' \"$HF_ENDPOINT\"", "sh"])
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, value.as_bytes());
+        std::fs::write(&script, "# my edits").unwrap();
+        assert!(prepare_shell(&dir).is_err());
+        assert_eq!(std::fs::read_to_string(script).unwrap(), "# my edits");
+        assert!(shell_export("PATH", value).is_err());
     }
 }

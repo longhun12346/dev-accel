@@ -9,7 +9,7 @@
    - 对非白名单域名的 HTTPS `CONNECT` 请求严格执行纯 TCP 透传，绝不解密流量。
 2. **密码学级别的白名单锁定（X.509 Name Constraints）**
    - 本地两级 CA 的中间证书通过 `Name Constraints` 锁死在上述 5 个白名单域名，且 Root CA 私钥**不落盘**，从密码学层面杜绝越权签发其他网站证书。
-   - 仅安装到当前用户存储（`CurrentUser\Root`），无需管理员权限，且支持在 Web 控制台一键卸载。
+   - Windows 使用 `CurrentUser\Root`。macOS 使用当前用户的默认钥匙串与用户信任域，在登录会话中授权。控制台按本机根证书的指纹卸载。macOS 的中间私钥和含面板令牌的运行文件以仅当前用户可读写的权限创建。
 3. **敏感凭证与写操作强制直连**
    - 任何携带 `Authorization`、`Cookie`、`X-GitHub-Token` 的请求，以及 `git-receive-pack`（`git push`）写操作，均**强制直连**，绝不经过第三方公共加速站。
 4. **本地控制 API 防 CSRF**

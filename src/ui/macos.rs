@@ -99,6 +99,8 @@ impl ApplicationHandler<Event> for App {
                 self.context = Some(context);
                 if let Err(err) = self.create_tray() {
                     tracing::warn!(%err, "menu bar unavailable; Web console still running");
+                } else {
+                    tracing::info!("macOS menu bar ready");
                 }
             }
             Event::Completed(result) => {
