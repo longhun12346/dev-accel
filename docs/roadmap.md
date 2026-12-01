@@ -92,6 +92,10 @@
 
 - [x] **双层 E2E 测试体系**
   - 离线确定性 Mock E2E（`tests/e2e_mock.rs`）：覆盖容灾切换、冷却、Range 206 流式转发、Docker 401→Token→302 剥离 Auth、凭证防泄露。
-  - 实网真机 E2E 验收脚本（`scripts/e2e-live.ps1`）：覆盖秒开、并发探活、CSRF 防护、`/api/verify`、GitHub Range 与 Docker manifest 真实拉取。
+- [ ] **TODO：完成真实桌面环境验收**
+  - macOS 登录桌面会话：验证 Keychain 根证书安装/卸载、网络 PAC 授权、菜单栏退出、SIGTERM 恢复和 Git `sslCAInfo` 回滚。
+  - Linux GNOME 桌面会话：验证 `gsettings` PAC、p11-kit 用户信任锚点、GTK/libappindicator 托盘、systemd 用户自启动、SIGTERM 恢复和环境变量回滚。
+  - Windows：运行 `scripts/e2e-live.ps1`，验证安装包启动、状态接口 Token、Git 配置回滚、异常退出恢复和 Docker manifest 拉取。
+  - 记录每个平台的操作系统版本、桌面环境、测试日期和结果，完成后再将此项改为 `[x]`。
 - [x] **Release 单文件发版优化**
   - 启用 `windows_subsystem = "windows"` 隐藏黑框（CLI 子命令自动 `AttachConsole`），LTO + `strip` + `opt-level = "z"` 精简为 ~4.1 MB 单文件。

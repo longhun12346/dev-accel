@@ -19,6 +19,8 @@ cargo build --release
 powershell -ExecutionPolicy Bypass -File scripts\e2e-live.ps1
 ```
 
+真实桌面验收仍是发布前 TODO。请在 macOS 登录桌面会话、Linux GNOME 桌面会话和 Windows 安装环境分别验证证书信任、PAC、托盘或菜单栏、自启动、SIGTERM 恢复、Git 配置回滚和 Docker manifest 拉取，并在 `docs/roadmap.md` 记录系统版本、桌面环境、测试日期与结果。
+
 ## 提交加速源变更
 
 如果你希望新增或移除 `mirrors.json` 中的公共加速源，请确保：
