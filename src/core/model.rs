@@ -161,7 +161,12 @@ impl NodeHealth {
     }
 
     /// 运行期或探活失败时触发指数退避冷却（429 限流给予更长初始冷却）
-    pub fn record_failure(&mut self, status_code: Option<u16>, reason: Option<String>, now: Instant) {
+    pub fn record_failure(
+        &mut self,
+        status_code: Option<u16>,
+        reason: Option<String>,
+        now: Instant,
+    ) {
         self.last_ok = false;
         self.score = 0.0;
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
@@ -210,7 +215,8 @@ mod tests {
     #[test]
     fn test_compute_score_throughput_cap_and_bias() {
         // github-release 吞吐加分上限 200 分
-        let huge = NodeHealth::compute_score(Capability::GithubRelease, 100, Some(1_000_000_000), 0);
+        let huge =
+            NodeHealth::compute_score(Capability::GithubRelease, 100, Some(1_000_000_000), 0);
         let latency_part = 10_000.0 / 100.0;
         assert!((huge - (latency_part + 200.0)).abs() < 1e-6, "got {huge}");
 

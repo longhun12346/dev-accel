@@ -32,16 +32,17 @@ pub struct CapabilityStatusView {
     pub nodes: Vec<NodeStatusView>,
 }
 
-/// 直连优先阈值：当本机直连 GitHub 延迟 <= 450ms 时自动优先直连，避免不必要的中转
+/// Limits apply to the sampled capability only.
 const DIRECT_PREFERRED_THRESHOLD_MS: u64 = 450;
+const DIRECT_RELEASE_MIN_BPS: u64 = 512 * 1024;
 
 /// 统一测速与容灾调度内核
 pub struct Scheduler {
     nodes: RwLock<Vec<MirrorNode>>,
     /// (node_id, capability) -> NodeHealth
     health: RwLock<HashMap<(String, Capability), NodeHealth>>,
-    /// 最近一次直连 GitHub 实测延迟（None 表示不可达或未测）
-    direct_github_ms: RwLock<Option<u64>>,
+    /// 最近一次对应能力的直连实测结果
+    direct: RwLock<HashMap<Capability, ProbeOutcome>>,
     /// 语言包管理器与工具生态镜像实测推荐（npm / PyPI / Cargo / Go / HF / Rustup）
     ecosystems: RwLock<Vec<EcosystemStatus>>,
     prober: Arc<Prober>,
@@ -52,7 +53,7 @@ impl Scheduler {
         Self {
             nodes: RwLock::new(nodes),
             health: RwLock::new(HashMap::new()),
-            direct_github_ms: RwLock::new(None),
+            direct: RwLock::new(HashMap::new()),
             ecosystems: RwLock::new(initial_ecosystem_list()),
             prober: Arc::new(prober),
         }
@@ -68,22 +69,38 @@ impl Scheduler {
         self.ecosystems.read().await.clone()
     }
 
-    /// 探测本机直连 GitHub 延迟并更新状态
-    pub async fn probe_direct_github(&self) -> Option<u64> {
-        let ms = self.prober.probe_direct_github_ms().await;
-        *self.direct_github_ms.write().await = ms;
-        ms
+    async fn probe_direct_github(&self) {
+        let probes = self.prober.probe_direct_github().await;
+        self.record_direct_probes(probes).await;
+    }
+
+    pub(crate) async fn record_direct_probes(
+        &self,
+        probes: impl IntoIterator<Item = ProbeOutcome>,
+    ) {
+        let mut direct = self.direct.write().await;
+        direct.extend(probes.into_iter().map(|p| (p.capability, p)));
     }
 
     pub async fn direct_github_ms(&self) -> Option<u64> {
-        *self.direct_github_ms.read().await
+        self.direct
+            .read()
+            .await
+            .get(&Capability::GithubRaw)
+            .filter(|probe| probe.ok)
+            .map(|probe| probe.latency_ms)
     }
 
-    /// 直连速度达标时返回 true（自动放行直连）
-    pub async fn should_prefer_direct_github(&self) -> bool {
-        self.direct_github_ms()
-            .await
-            .is_some_and(|ms| ms <= DIRECT_PREFERRED_THRESHOLD_MS)
+    pub async fn should_prefer_direct_github(&self, cap: Capability) -> bool {
+        self.direct.read().await.get(&cap).is_some_and(|p| {
+            p.ok && p.latency_ms <= DIRECT_PREFERRED_THRESHOLD_MS
+                && (cap != Capability::GithubRelease
+                    || p.throughput_bps.unwrap_or(0) >= DIRECT_RELEASE_MIN_BPS)
+        })
+    }
+
+    pub async fn mark_direct_unavailable(&self, cap: Capability) {
+        self.direct.write().await.remove(&cap);
     }
 
     /// 并发探测全部能力、直连基准与包管理器镜像（并行执行，大幅缩短首轮测速等待）
@@ -285,11 +302,81 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
+    async fn direct_preference_uses_its_own_probe_and_release_bandwidth() {
+        let scheduler = Scheduler::new(vec![], Prober::new(Duration::from_secs(1)).unwrap());
+        let raw = ProbeOutcome {
+            node_id: "DIRECT".into(),
+            capability: Capability::GithubRaw,
+            ok: true,
+            latency_ms: 100,
+            throughput_bps: None,
+            status_code: Some(200),
+            reason: None,
+        };
+        let mut release = ProbeOutcome {
+            capability: Capability::GithubRelease,
+            throughput_bps: Some(1024),
+            ..raw.clone()
+        };
+        scheduler.record_direct_probes([raw, release.clone()]).await;
+        assert!(
+            scheduler
+                .should_prefer_direct_github(Capability::GithubRaw)
+                .await
+        );
+        assert!(
+            !scheduler
+                .should_prefer_direct_github(Capability::GitClone)
+                .await
+        );
+        assert!(
+            !scheduler
+                .should_prefer_direct_github(Capability::GithubRelease)
+                .await
+        );
+        release.throughput_bps = Some(DIRECT_RELEASE_MIN_BPS);
+        scheduler.record_direct_probes([release]).await;
+        assert!(
+            scheduler
+                .should_prefer_direct_github(Capability::GithubRelease)
+                .await
+        );
+        scheduler
+            .mark_direct_unavailable(Capability::GithubRelease)
+            .await;
+        assert!(
+            !scheduler
+                .should_prefer_direct_github(Capability::GithubRelease)
+                .await
+        );
+        assert!(
+            scheduler
+                .should_prefer_direct_github(Capability::GithubRaw)
+                .await
+        );
+    }
+
+    #[tokio::test]
     async fn test_group_diversity_and_cooldown() {
         let nodes = vec![
-            MirrorNode::new("gh-1", "https://a.example/", "grp-a", [Capability::GitClone]),
-            MirrorNode::new("gh-2", "https://b.example/", "grp-a", [Capability::GitClone]),
-            MirrorNode::new("gh-3", "https://c.example/", "grp-b", [Capability::GitClone]),
+            MirrorNode::new(
+                "gh-1",
+                "https://a.example/",
+                "grp-a",
+                [Capability::GitClone],
+            ),
+            MirrorNode::new(
+                "gh-2",
+                "https://b.example/",
+                "grp-a",
+                [Capability::GitClone],
+            ),
+            MirrorNode::new(
+                "gh-3",
+                "https://c.example/",
+                "grp-b",
+                [Capability::GitClone],
+            ),
         ];
         let prober = Prober::new(Duration::from_secs(3)).unwrap();
         let sched = Scheduler::new(nodes, prober);

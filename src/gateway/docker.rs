@@ -2,7 +2,9 @@ use crate::core::model::Capability;
 use crate::core::scheduler::Scheduler;
 use crate::gateway::server::{full_body, stream_from_reqwest, GatewayBody};
 use bytes::Bytes;
-use hyper::header::{HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, USER_AGENT};
+use hyper::header::{
+    HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, USER_AGENT,
+};
 use hyper::{Method, Request, Response, StatusCode};
 use reqwest::Client;
 use std::collections::HashMap;
@@ -27,6 +29,7 @@ pub struct DockerGateway {
     no_redirect_client: Client,
     token_client: Client,
     /// (node_id, scope) -> CachedToken
+    refresh_locks: [tokio::sync::Mutex<()>; 32],
     tokens: RwLock<HashMap<(String, String), CachedToken>>,
 }
 
@@ -47,11 +50,15 @@ impl DockerGateway {
             scheduler,
             no_redirect_client,
             token_client,
+            refresh_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             tokens: RwLock::new(HashMap::new()),
         })
     }
 
-    pub async fn handle_request(&self, req: Request<hyper::body::Incoming>) -> Response<GatewayBody> {
+    pub async fn handle_request(
+        &self,
+        req: Request<hyper::body::Incoming>,
+    ) -> Response<GatewayBody> {
         let method = req.method().clone();
         let path_and_query = req
             .uri()
@@ -70,7 +77,10 @@ impl DockerGateway {
         }
 
         if method != Method::GET && method != Method::HEAD {
-            return text_response(StatusCode::METHOD_NOT_ALLOWED, "dev-accel docker gateway is read-only");
+            return text_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "dev-accel docker gateway is read-only",
+            );
         }
 
         let accept = req
@@ -87,7 +97,10 @@ impl DockerGateway {
             .to_string();
 
         let scope = extract_pull_scope(path_and_query);
-        let candidates = self.scheduler.select_candidates(Capability::DockerRegistry, 4).await;
+        let candidates = self
+            .scheduler
+            .select_candidates(Capability::DockerRegistry, 4)
+            .await;
         if candidates.is_empty() {
             return text_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -98,7 +111,15 @@ impl DockerGateway {
         for ranked in candidates {
             let node = &ranked.node;
             match self
-                .forward_to_upstream(node.id.as_str(), &node.base_url, &method, path_and_query, &ua, accept.as_deref(), scope.as_deref())
+                .forward_to_upstream(
+                    node.id.as_str(),
+                    &node.base_url,
+                    &method,
+                    path_and_query,
+                    &ua,
+                    accept.as_deref(),
+                    scope.as_deref(),
+                )
                 .await
             {
                 Ok(resp) => return resp,
@@ -144,15 +165,11 @@ impl DockerGateway {
 
         // 若上游返回 401，自动按 WWW-Authenticate 换取 Token 并重试一次
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            let www_auth = resp
-                .headers()
-                .get(reqwest::header::WWW_AUTHENTICATE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-
             if let Some(sc) = scope {
-                if let Some(new_token) = self.fetch_and_cache_token(node_id, &www_auth, sc, ua).await {
+                if let Some(new_token) = self
+                    .fetch_and_cache_token(node_id, resp.headers(), sc, ua, cached_token.as_deref())
+                    .await
+                {
                     resp = self
                         .send_once(method, &url, ua, accept, Some(&new_token))
                         .await
@@ -181,8 +198,14 @@ impl DockerGateway {
         }
 
         let status = resp.status();
-        if status.as_u16() == 429 || status.is_server_error() || status == reqwest::StatusCode::FORBIDDEN {
-            return Err((Some(status.as_u16()), format!("upstream-http-{}", status.as_u16())));
+        if status.as_u16() == 429
+            || status.is_server_error()
+            || status == reqwest::StatusCode::FORBIDDEN
+        {
+            return Err((
+                Some(status.as_u16()),
+                format!("upstream-http-{}", status.as_u16()),
+            ));
         }
 
         let mut builder = Response::builder().status(status.as_u16());
@@ -243,47 +266,49 @@ impl DockerGateway {
     async fn fetch_and_cache_token(
         &self,
         node_id: &str,
-        www_auth: &str,
+        headers: &reqwest::header::HeaderMap,
         scope: &str,
         ua: &str,
+        rejected: Option<&str>,
     ) -> Option<String> {
-        let realm = extract_quoted_param(www_auth, "realm")?;
-        let service = extract_quoted_param(www_auth, "service");
-        let mut url = format!("{realm}?scope={scope}");
-        if let Some(svc) = service {
-            url.push_str(&format!("&service={svc}"));
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        (node_id, scope).hash(&mut hash);
+        let _refresh = self.refresh_locks[hash.finish() as usize % self.refresh_locks.len()]
+            .lock()
+            .await;
+        if let Some(current) = self.get_cached_token(node_id, scope).await {
+            if Some(current.as_str()) != rejected {
+                return Some(current);
+            }
         }
-
-        let resp = self
-            .token_client
-            .get(&url)
-            .header(USER_AGENT, ua)
-            .send()
-            .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let json: serde_json::Value = resp.json().await.ok()?;
-        let token = json
-            .get("token")
-            .or_else(|| json.get("access_token"))
-            .and_then(|v| v.as_str())?
-            .to_string();
-
-        let ttl_secs = json
-            .get("expires_in")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(240)
-            .saturating_sub(30)
-            .clamp(30, 600);
-
+        let issued = Instant::now();
+        let response =
+            crate::core::registry_auth::fetch(&self.token_client, headers, scope, ua).await?;
+        let ttl_secs = cache_lifetime(response.expires_in);
+        let token = response.into_value()?;
+        let expires_at = issued + Duration::from_secs(ttl_secs);
         let mut map = self.tokens.write().await;
+        let now = Instant::now();
+        map.retain(|_, value| value.expires_at > now);
+        map.remove(&(node_id.to_owned(), scope.to_owned()));
+        if expires_at <= now {
+            return Some(token);
+        }
+        if map.len() >= 256 {
+            if let Some(key) = map
+                .iter()
+                .min_by_key(|(_, value)| value.expires_at)
+                .map(|(key, _)| key.clone())
+            {
+                map.remove(&key);
+            }
+        }
         map.insert(
             (node_id.to_string(), scope.to_string()),
             CachedToken {
                 token: token.clone(),
-                expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+                expires_at,
             },
         );
         Some(token)
@@ -305,12 +330,10 @@ pub fn extract_pull_scope(path_and_query: &str) -> Option<String> {
     None
 }
 
-fn extract_quoted_param<'a>(header: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("{key}=\"");
-    let start = header.find(&needle)? + needle.len();
-    let rest = &header[start..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+fn cache_lifetime(ttl: Option<u64>) -> u64 {
+    // Registry token responses default to 60s. Leave a proportional renewal margin.
+    let ttl = ttl.unwrap_or(60).min(600);
+    ttl - (ttl / 10).min(30)
 }
 
 fn to_reqwest_method(m: &Method) -> reqwest::Method {
@@ -367,21 +390,10 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_quoted_param_variants() {
-        let h = r#"Bearer realm="https://auth.example.com/token",service="registry.docker.io",scope="repository:x:pull""#;
-        assert_eq!(
-            extract_quoted_param(h, "realm"),
-            Some("https://auth.example.com/token")
-        );
-        assert_eq!(
-            extract_quoted_param(h, "service"),
-            Some("registry.docker.io")
-        );
-        // 不存在的 key
-        assert_eq!(extract_quoted_param(h, "missing"), None);
-        // 缺少闭合引号必须安全返回 None（绝不能 panic）
-        assert_eq!(extract_quoted_param(r#"Bearer realm="unclosed"#, "realm"), None);
-        // 空 header
-        assert_eq!(extract_quoted_param("", "realm"), None);
+    fn short_lived_tokens_never_outlive_the_issuer_ttl() {
+        assert_eq!(cache_lifetime(Some(0)), 0);
+        assert_eq!(cache_lifetime(Some(3)), 3);
+        assert!(cache_lifetime(None) <= 60);
+        assert!(cache_lifetime(Some(3600)) <= 600);
     }
 }

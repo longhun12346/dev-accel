@@ -9,26 +9,22 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use std::net::TcpListener as StdTcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
-fn pick_free_port() -> u16 {
-    StdTcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+async fn bind_listener() -> (TcpListener, u16) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
 }
 
 async fn spawn_mock_http<F>(handler: F) -> (u16, tokio::task::JoinHandle<()>)
 where
     F: Fn(Request<hyper::body::Incoming>) -> Response<Full<Bytes>> + Send + Sync + 'static,
 {
-    let port = pick_free_port();
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let (listener, port) = bind_listener().await;
     let handler = Arc::new(handler);
 
     let task = tokio::spawn(async move {
@@ -95,7 +91,9 @@ async fn e2e_github_failover_cooldown_and_range_streaming() {
             Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/octet-stream")
-                .body(Full::new(Bytes::from_static(b"full-release-binary-payload")))
+                .body(Full::new(Bytes::from_static(
+                    b"full-release-binary-payload",
+                )))
                 .unwrap()
         }
     })
@@ -142,12 +140,12 @@ async fn e2e_github_failover_cooldown_and_range_streaming() {
         })
         .await;
 
-    let gw_port = pick_free_port();
+    let (listener, gw_port) = bind_listener().await;
     let server = Arc::new(GatewayServer::new(Arc::clone(&scheduler), gw_port).unwrap());
     let gw_task = tokio::spawn({
         let s = Arc::clone(&server);
         async move {
-            let _ = s.run().await;
+            let _ = s.run_on(listener).await;
         }
     });
 
@@ -178,11 +176,20 @@ async fn e2e_github_failover_cooldown_and_range_streaming() {
         .unwrap();
     assert_eq!(resp2.status(), 206);
     assert_eq!(
-        resp2.headers().get("content-range").unwrap().to_str().unwrap(),
+        resp2
+            .headers()
+            .get("content-range")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "bytes 0-9/100"
     );
     assert_eq!(resp2.text().await.unwrap(), "0123456789");
-    assert_eq!(hits_a.load(Ordering::SeqCst), 1, "mock-a should remain in cooldown");
+    assert_eq!(
+        hits_a.load(Ordering::SeqCst),
+        1,
+        "mock-a should remain in cooldown"
+    );
     assert_eq!(hits_b.load(Ordering::SeqCst), 2);
 
     gw_task.abort();
@@ -198,7 +205,9 @@ async fn e2e_docker_registry_token_and_blob_redirect_strip_auth() {
         if req.headers().contains_key(AUTHORIZATION) {
             return Response::builder()
                 .status(StatusCode::FORBIDDEN)
-                .body(Full::new(Bytes::from_static(b"Authorization header forbidden on presigned URL")))
+                .body(Full::new(Bytes::from_static(
+                    b"Authorization header forbidden on presigned URL",
+                )))
                 .unwrap();
         }
         Response::builder()
@@ -241,7 +250,10 @@ async fn e2e_docker_registry_token_and_blob_redirect_strip_auth() {
         }
         Response::builder()
             .status(StatusCode::FOUND)
-            .header(LOCATION, format!("http://127.0.0.1:{oss_port}/blob/sha256:123"))
+            .header(
+                LOCATION,
+                format!("http://127.0.0.1:{oss_port}/blob/sha256:123"),
+            )
             .body(Full::new(Bytes::new()))
             .unwrap()
     })
@@ -267,12 +279,12 @@ async fn e2e_docker_registry_token_and_blob_redirect_strip_auth() {
         })
         .await;
 
-    let gw_port = pick_free_port();
+    let (listener, gw_port) = bind_listener().await;
     let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
     let gw_task = tokio::spawn({
         let s = Arc::clone(&server);
         async move {
-            let _ = s.run().await;
+            let _ = s.run_on(listener).await;
         }
     });
 
@@ -334,12 +346,12 @@ async fn e2e_sensitive_auth_never_leaks_to_public_mirror() {
             .await;
     }
 
-    let gw_port = pick_free_port();
+    let (listener, gw_port) = bind_listener().await;
     let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
     let gw_task = tokio::spawn({
         let s = Arc::clone(&server);
         async move {
-            let _ = s.run().await;
+            let _ = s.run_on(listener).await;
         }
     });
 
@@ -387,7 +399,11 @@ async fn e2e_prober_rejects_fake_200_and_invalid_payloads() {
         "fake-gh",
         format!("http://127.0.0.1:{fake_port}/"),
         "fake",
-        [Capability::GithubRelease, Capability::GithubRaw, Capability::GitClone],
+        [
+            Capability::GithubRelease,
+            Capability::GithubRaw,
+            Capability::GitClone,
+        ],
     );
     let fake_dk = MirrorNode::new(
         "fake-dk",
@@ -398,11 +414,19 @@ async fn e2e_prober_rejects_fake_200_and_invalid_payloads() {
 
     let r_rel = prober.probe(&fake_gh, Capability::GithubRelease).await;
     assert!(!r_rel.ok);
-    assert!(r_rel.reason.as_deref().unwrap_or("").starts_with("fake-200"));
+    assert!(r_rel
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .starts_with("fake-200"));
 
     let r_raw = prober.probe(&fake_gh, Capability::GithubRaw).await;
     assert!(!r_raw.ok);
-    assert!(r_raw.reason.as_deref().unwrap_or("").starts_with("fake-200"));
+    assert!(r_raw
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .starts_with("fake-200"));
 
     let r_git = prober.probe(&fake_gh, Capability::GitClone).await;
     assert!(!r_git.ok);
@@ -421,8 +445,7 @@ async fn e2e_connect_non_whitelist_tcp_passthrough() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // 启动一个本地 TCP Echo 服务模拟非白名单目标
-    let echo_port = pick_free_port();
-    let echo_listener = TcpListener::bind(("127.0.0.1", echo_port)).await.unwrap();
+    let (echo_listener, echo_port) = bind_listener().await;
     let echo_task = tokio::spawn(async move {
         if let Ok((mut sock, _)) = echo_listener.accept().await {
             let mut buf = [0u8; 64];
@@ -434,12 +457,12 @@ async fn e2e_connect_non_whitelist_tcp_passthrough() {
 
     let prober = Prober::new(Duration::from_secs(3)).unwrap();
     let scheduler = Arc::new(Scheduler::new(vec![], prober));
-    let gw_port = pick_free_port();
+    let (listener, gw_port) = bind_listener().await;
     let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
     let gw_task = tokio::spawn({
         let s = Arc::clone(&server);
         async move {
-            let _ = s.run().await;
+            let _ = s.run_on(listener).await;
         }
     });
 
@@ -453,15 +476,17 @@ async fn e2e_connect_non_whitelist_tcp_passthrough() {
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", gw_port))
         .await
         .unwrap();
-    let req = format!(
-        "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n"
-    );
+    let req =
+        format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
 
     let mut hdr_buf = [0u8; 256];
     let n = stream.read(&mut hdr_buf).await.unwrap();
     let hdr_str = String::from_utf8_lossy(&hdr_buf[..n]);
-    assert!(hdr_str.contains("200"), "expected 200 OK for CONNECT, got: {hdr_str}");
+    assert!(
+        hdr_str.contains("200"),
+        "expected 200 OK for CONNECT, got: {hdr_str}"
+    );
 
     // 隧道建立后发送明文负载，应原样回显（证明未进行 TLS MITM）
     stream.write_all(b"ping-passthrough").await.unwrap();
@@ -507,12 +532,12 @@ async fn e2e_forward_preserves_content_encoding() {
         })
         .await;
 
-    let gw_port = pick_free_port();
+    let (listener, gw_port) = bind_listener().await;
     let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
     let gw_task = tokio::spawn({
         let s = Arc::clone(&server);
         async move {
-            let _ = s.run().await;
+            let _ = s.run_on(listener).await;
         }
     });
 
@@ -585,12 +610,12 @@ async fn e2e_forward_preserves_download_semantics() {
             .await;
     }
 
-    let gw_port = pick_free_port();
+    let (listener, gw_port) = bind_listener().await;
     let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
     let gw_task = tokio::spawn({
         let s = Arc::clone(&server);
         async move {
-            let _ = s.run().await;
+            let _ = s.run_on(listener).await;
         }
     });
 
@@ -671,12 +696,12 @@ async fn e2e_cookie_request_never_hits_public_mirror() {
         })
         .await;
 
-    let gw_port = pick_free_port();
+    let (listener, gw_port) = bind_listener().await;
     let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
     let gw_task = tokio::spawn({
         let s = Arc::clone(&server);
         async move {
-            let _ = s.run().await;
+            let _ = s.run_on(listener).await;
         }
     });
 
@@ -738,12 +763,12 @@ async fn e2e_never_hits_public_mirror() {
         })
         .await;
 
-    let gw_port = pick_free_port();
+    let (listener, gw_port) = bind_listener().await;
     let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
     let gw_task = tokio::spawn({
         let s = Arc::clone(&server);
         async move {
-            let _ = s.run().await;
+            let _ = s.run_on(listener).await;
         }
     });
 
@@ -809,12 +834,12 @@ async fn e2e_git_clone_routes_to_mirror() {
         })
         .await;
 
-    let gw_port = pick_free_port();
+    let (listener, gw_port) = bind_listener().await;
     let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
     let gw_task = tokio::spawn({
         let s = Arc::clone(&server);
         async move {
-            let _ = s.run().await;
+            let _ = s.run_on(listener).await;
         }
     });
 

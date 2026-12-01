@@ -60,13 +60,13 @@
   - 将 GitHub 文件下载（含 `Range` 断点续传）与 Docker Blob 转发改造为 `StreamBody` 边下边传，恒定低内存占用。
   - 明确边界：拿到上游响应头之前遇到超时/`429`/`5xx` 立即切换下一个节点重试；收到 `200`/`206` 后立刻流式透传，大文件断点续传交由客户端 `Range` 配合。
 - [x] **`winget` `wininet` 安全接管与还原（兼容 JSONC）**
-  - 读写 `%LOCALAPPDATA%\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\settings.json` 中的 `network.downloader = "wininet"`（实测本机默认值为 `"do"`），解析前需兼容剥离 JSONC 注释（`//` 与 `/* ... */`），并保留原文件备份与 `state.json` 防覆盖回滚。
+  - 读写 `%LOCALAPPDATA%\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\settings.json` 中的 `network.downloader = "wininet"`（实测本机默认值为 `"do"`），使用保留注释、空白和 BOM 的 JSONC CST 只修改 `network.downloader`，并保留 `state.json` 防覆盖回滚。
 - [x] **WinINET PAC 立即刷新通知与代理冲突保护**
   - 接管或还原注册表 `AutoConfigURL` 后，调用 Win32 `InternetSetOptionW`（`INTERNET_OPTION_SETTINGS_CHANGED` + `INTERNET_OPTION_REFRESH`）通知系统与浏览器/`winget` 立刻生效。
   - **空字符串边界处理**：实测 Windows 注册表中 `AutoConfigURL` 可能存在但值为空字符串 `""`，读取时需将空字符串视为 `None`，避免误判为“已有自定义 PAC”。
   - **全局代理冲突提醒**：若检测到用户已开启全局代理（`ProxyEnable == 1` 且 `ProxyServer` 非空，如 Clash/v2ray），在体检和 Web 面板明确提示冲突风险，且不强行关闭用户的全局代理。
 - [x] **本地根证书信任状态检测与一键卸载**
-  - 通过 `certutil -user -verifystore Root "dev-accel Local Root CA"` 退出码（`0` 为已信任，非 `0` 如 `NTE_NOT_FOUND` 为未安装）精准判断信任状态；卸载时调用 `certutil -user -delstore Root "dev-accel Local Root CA"`。
+  - 读取本地 Root CA 的 SHA-1 指纹，以证书指纹调用 `certutil -user -verifystore Root <thumbprint>` 检测当前实例是否已信任；卸载时只删除该指纹对应的证书，避免同名证书误删。
 - [x] **看门狗 + 优雅退出完整闭环**
   - 接管任何外部配置（PAC / `winget` / Git）前先持久化 `state.json` 并拉起 `dev-accel watchdog` 子进程。
   - 统一处理 `Ctrl+C` 与系统托盘“安全退出”信号，主动还原所有接管项并清理 `state.json` 与 `runtime.json`。

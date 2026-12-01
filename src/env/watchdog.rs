@@ -1,6 +1,8 @@
 use crate::env::git::restore_git_github_proxy;
-use crate::env::runtime::{default_app_data_dir, default_runtime_path, silent_command};
-use crate::env::state::EnvStateSnapshot;
+use crate::env::runtime::{
+    default_app_data_dir, default_runtime_path, silent_command, RuntimeInfo,
+};
+use crate::env::state::{EnvStateSnapshot, TakeoverEntry};
 use crate::env::user_env::{
     restore_goproxy, restore_npm_registry, restore_pip_index, restore_user_env,
 };
@@ -16,6 +18,21 @@ use tracing::{info, warn};
 /// 默认状态快照路径（位于用户本地应用数据目录）
 pub fn default_state_path() -> PathBuf {
     default_app_data_dir().join("state.json")
+}
+
+/// 确保启动、离线还原与上一实例的看门狗不会同时处理同一快照。
+pub fn lock_recovery(path: &Path) -> Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 /// 启动独立看门狗子进程，监控主进程存活并在异常崩溃时按 `state.json` 安全还原配置
@@ -41,15 +58,21 @@ pub fn spawn_watchdog(parent_pid: u32, state_path: &Path) -> Result<()> {
 pub fn run_watchdog_loop(target_pid: u32, state_path: &Path) -> Result<()> {
     info!(target_pid, path = %state_path.display(), "watchdog started (zero-polling)");
     wait_for_process_exit(target_pid);
+    let _recovery_lock = lock_recovery(state_path)?;
 
-    if let Some(snapshot) = EnvStateSnapshot::load_from(state_path)? {
+    if let Some(mut snapshot) = EnvStateSnapshot::load_from(state_path)? {
         if snapshot.pid == target_pid {
-            warn!(target_pid, "main process exited unexpectedly, restoring env snapshot");
-            restore_snapshot(&snapshot);
-            let _ = std::fs::remove_file(state_path);
+            warn!(
+                target_pid,
+                "main process exited unexpectedly, restoring env snapshot"
+            );
+            restore_snapshot(&mut snapshot, state_path)?;
         }
     }
-    let _ = std::fs::remove_file(default_runtime_path());
+    let runtime_path = default_runtime_path();
+    if RuntimeInfo::load_from(&runtime_path)?.is_some_and(|rt| rt.pid == target_pid) {
+        std::fs::remove_file(runtime_path)?;
+    }
     Ok(())
 }
 
@@ -77,24 +100,22 @@ fn wait_for_process_exit(pid: u32) {
 }
 
 /// 按快照安全还原所有接管项（仅还原当前值仍等于程序写入值的配置）
-pub fn restore_snapshot(snapshot: &EnvStateSnapshot) {
-    let wg_path = default_winget_settings_path();
-    for entry in &snapshot.entries {
-        let res = match entry.key.as_str() {
-            "git:http.https://github.com.proxy" => restore_git_github_proxy(entry),
-            "wininet:AutoConfigURL" => restore_pac_url(entry),
-            "winget:network.downloader" => restore_winget_downloader(&wg_path, entry),
-            "npm:registry" => restore_npm_registry(entry),
-            "pip:global.index-url" => restore_pip_index(entry),
-            "go:GOPROXY" => restore_goproxy(entry),
-            k if k.starts_with("env:") => restore_user_env(entry),
-            _ => continue,
-        };
-        match res {
-            Ok(true) => info!(key = %entry.key, "restored takeover entry"),
-            Ok(false) => info!(key = %entry.key, "skipped restore (modified by user)"),
-            Err(e) => warn!(key = %entry.key, error = %e, "failed to restore entry"),
+pub fn restore_snapshot(snapshot: &mut EnvStateSnapshot, path: &Path) -> Result<()> {
+    snapshot.restore_selected(path, |_| true, restore_entry)
+}
+
+pub(crate) fn restore_entry(entry: &TakeoverEntry) -> Result<bool> {
+    match entry.key.as_str() {
+        "git:http.https://github.com.proxy" => restore_git_github_proxy(entry),
+        "wininet:AutoConfigURL" => restore_pac_url(entry),
+        "winget:network.downloader" => {
+            restore_winget_downloader(&default_winget_settings_path(), entry)
         }
+        "npm:registry" => restore_npm_registry(entry),
+        "pip:global.index-url" => restore_pip_index(entry),
+        "go:GOPROXY" => restore_goproxy(entry),
+        k if k.starts_with("env:") => restore_user_env(entry),
+        k => anyhow::bail!("unknown takeover key {k}"),
     }
 }
 

@@ -16,8 +16,10 @@ pub fn get_global_git_config(key: &str) -> Result<Option<String>> {
         } else {
             Ok(Some(val))
         }
-    } else {
+    } else if output.status.code() == Some(1) && output.stderr.is_empty() {
         Ok(None)
+    } else {
+        anyhow::bail!("git config read failed ({})", output.status)
     }
 }
 
@@ -54,9 +56,10 @@ pub fn restore_git_github_proxy(entry: &TakeoverEntry) -> Result<bool> {
             }
         }
         None => {
-            let _ = silent_command("git")
+            let status = silent_command("git")
                 .args(["config", "--global", "--unset", GIT_GITHUB_PROXY_KEY])
                 .status()?;
+            anyhow::ensure!(status.success(), "git config unset failed ({status})");
         }
     }
     Ok(true)

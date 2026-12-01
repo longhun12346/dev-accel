@@ -20,20 +20,28 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
       - name: Run tests before release
-        run: cargo test --all-targets
+        run: cargo test --all-targets --locked
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Package artifacts & SHA256SUMS
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+          if (-not (Test-Path target\release\dev-accel.exe)) { throw "Release binary was not produced" }
           Copy-Item -Force target\release\dev-accel.exe dist\dev-accel.exe
           $zip = "dist\dev-accel-$tag-windows-x86_64.zip"
           Compress-Archive -Path dist\dev-accel.exe, README.md, LICENSE -DestinationPath $zip
+          if ((Get-Item dist\dev-accel.exe).Length -lt 1000000) { throw "Release binary is unexpectedly small" }
           $exeHash = (Get-FileHash dist\dev-accel.exe -Algorithm SHA256).Hash
           $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash
           "$exeHash  dev-accel.exe`n$zipHash  dev-accel-$tag-windows-x86_64.zip" | Set-Content -Encoding UTF8 dist\SHA256SUMS.txt

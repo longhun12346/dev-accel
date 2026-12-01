@@ -1,5 +1,5 @@
 use crate::env::ca::LocalCaBundle;
-use crate::gateway::github::GITHUB_WHITELIST_HOSTS;
+use crate::gateway::github::github_host;
 use anyhow::Result;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
@@ -23,12 +23,12 @@ impl TlsCertCache {
     }
 
     pub fn is_mitm_allowed(host: &str) -> bool {
-        let host_lower = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
-        GITHUB_WHITELIST_HOSTS.contains(&host_lower.as_str())
+        github_host(host).is_some()
     }
 
     pub async fn get_or_issue(&self, host: &str) -> Result<Arc<ServerConfig>> {
-        let host_lower = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+        let host_lower =
+            github_host(host).ok_or_else(|| anyhow::anyhow!("host outside TLS allowlist"))?;
         if let Some(cfg) = self.cache.read().await.get(&host_lower) {
             return Ok(Arc::clone(cfg));
         }
@@ -49,7 +49,10 @@ impl TlsCertCache {
             .with_single_cert(certs, key)?;
         let cfg = Arc::new(cfg);
 
-        self.cache.write().await.insert(host_lower, Arc::clone(&cfg));
+        self.cache
+            .write()
+            .await
+            .insert(host_lower, Arc::clone(&cfg));
         Ok(cfg)
     }
 }

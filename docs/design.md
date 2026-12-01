@@ -40,8 +40,8 @@
 ### 2.1 GitHub 下载与 `winget`（沿用 `winget-accel` 成熟方案）
 
 - **接入方式**：本地 HTTPS 代理 + 动态 PAC（`http://127.0.0.1:<port>/pac`）+ `winget` 切换 `wininet`。
-- **证书策略**：两级本地 CA（RSA 根证书 + 带 `Name Constraints` 的中间 CA），仅允许签发白名单域名（`github.com`、`objects.githubusercontent.com`、`codeload.github.com`、`release-assets.githubusercontent.com`）。
-- **路径分流**：仅改写 `/releases/download/`、`/archive/`、`/raw/`、`/blob/` 等下载路径，普通页面原样转发。
+- **证书策略**：两级本地 CA（根证书 + 带 `Name Constraints` 的中间 CA），仅允许签发白名单域名（`github.com`、`objects.githubusercontent.com`、`codeload.github.com`、`release-assets.githubusercontent.com`）。
+- **路径分流**：仅对明确的公开下载和 Git 读取协议进行分流，带签名查询参数的请求走直连，普通页面原样转发。
 
 ### 2.2 Git 公开仓库 `clone` / `fetch`（主推方案 A）
 

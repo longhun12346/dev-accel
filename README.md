@@ -20,7 +20,7 @@
    - **Git 公开仓库 `clone` / `fetch`**（流式转发 + 敏感凭证强制直连）
    - **Docker 镜像拉取**（免 MITM 本地 HTTP Registry v2 网关，后台无缝切换上游）
 2. **轻量扩展（按需附加）**：对于本身有稳定官方镜像协议的生态（如 `HF_ENDPOINT`、`RUSTUP_*`、`GOPROXY`、`ELECTRON_MIRROR` 等），仅以**无侵入的轻量环境变量开关**或**测速建议**形式按需提供，避免陷入复杂配置文件（如 `settings.xml` / `gradle`）的解析与改写泥潭。
-3. **本机实测优选与防假阳性**：启动和运行期在本机对候选池进行内容级探活、吞吐测速与加权优选，单节点失效/限流自动切换；直连达标时自动放行直连。
+3. **本机实测优选与防假阳性**：启动和运行期在本机对候选池进行内容级探活、吞吐测速与加权优选，单节点失效/限流自动切换；Release、Raw 和 Git 分别测速。对应采样耗时不超过 450 ms 时优先直连，Release 还需达到 512 KiB/s。公开请求直连遇到连接错误、429 或 5xx 时切换健康镜像。
 4. **严格的安全与恢复边界**：最小权限、不劫持敏感凭证流量、所有系统/工具配置接管均可安全回滚。
 
 ## 核心原则
@@ -55,7 +55,7 @@ cargo run -- serve --port 18080 --no-tray
 # 3. 本机环境体检（检查 Git / Docker / 遗留接管状态）
 cargo run -- doctor
 
-# 4. 安全还原遗留的系统/工具接管配置
+# 4. 网关退出后还原遗留配置；失败项保留原值，可在排除故障后再次运行
 cargo run -- restore
 ```
 
@@ -67,6 +67,8 @@ cargo run -- restore
 - `GET/POST /gh/https://github.com/...`：GitHub / Git 公开资产转发入口（自动容灾 + 凭证直连保护）
 - `CONNECT <host>:<port>`：白名单 GitHub 域名使用 `Name Constraints` 本地 CA 透明加速，非白名单域名直接 TCP 透传
 - `GET /health`、`GET /api/status`、`POST /api/probe`（需 `X-Dev-Accel-Token`）
+
+管理 API 的请求体上限为 64 KiB。公开 Git 请求在 16 MiB 以内可以缓冲并切换镜像，更大或长度未知的请求体会流式直连原站。带额外查询参数的 GitHub 下载也走直连，以保护签名链接。
 
 ## 文档
 

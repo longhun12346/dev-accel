@@ -58,6 +58,9 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     code { background: #0f172a; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
     .footer-ack { margin-top: 28px; padding: 14px 18px; border-radius: 10px; background: rgba(30,41,59,.55); border: 1px solid var(--border); font-size: 12px; color: var(--muted); line-height: 1.7; }
     .footer-ack strong { color: var(--text); }
+    .mirror-row { display:flex; justify-content:space-between; font-size:12px; margin:4px 0; }
+    .empty-log { color:var(--muted); text-align:center; }
+    .log-target { max-width:320px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   </style>
 </head>
 <body>
@@ -236,6 +239,15 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
 
   <div id="toast" class="toast"></div>
 
+  <template id="eco-card">
+    <div class="card">
+      <div class="card-head"><div>
+        <span class="card-title"></span> <span class="best badge" style="margin-left:6px;"></span>
+      </div><label class="switch"><input type="checkbox"><span class="slider"></span></label></div>
+      <div class="card-desc"></div><div class="mirrors" style="margin-bottom:12px;"></div>
+      <button class="btn secondary" style="width:100%;"></button>
+    </div>
+  </template>
   <script>
     const TOKEN = new URLSearchParams(location.search).get('token') || '';
     let stateData = null;
@@ -300,44 +312,38 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       const el = document.getElementById('eco-cards');
       const list = stateData?.ecosystems || [];
       const enabledMap = stateData?.env?.eco_enabled || {};
-      el.innerHTML = list.map((eco, idx) => {
+      el.replaceChildren(...list.map(eco => {
+        const card = document.getElementById('eco-card').content.cloneNode(true);
         const best = eco.best;
-        const isOn = !!enabledMap[eco.id];
-        const rows = eco.mirrors.map(m =>
-          `<div style="display:flex;justify-content:space-between;font-size:12px;margin:4px 0;color:${m.ok ? '#cbd5e1' : '#64748b'};">
-            <span>${m.name}</span>
-            <span>${m.ok ? m.latency_ms + ' ms' : (m.latency_ms ? '不可用' : '测速中...')}</span>
-          </div>`
-        ).join('');
-        const toggleHtml = eco.supports_toggle
-          ? `<label class="switch">
-               <input type="checkbox" ${isOn ? 'checked' : ''} ${best || isOn ? '' : 'disabled'} onchange="toggleEco('${eco.id}', '${eco.title}', this.checked)" />
-               <span class="slider"></span>
-             </label>`
-          : `<span class="badge direct">手动粘贴</span>`;
-        return `
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <span class="card-title">${eco.title}</span>
-                <span class="badge ${best ? 'ok' : 'direct'}" style="margin-left:6px;">${best ? best.name + ' ' + best.latency_ms + 'ms' : '测速中'}</span>
-              </div>
-              ${toggleHtml}
-            </div>
-            <div class="card-desc">${eco.note}</div>
-            <div style="margin-bottom:12px;">${rows}</div>
-            <button class="btn secondary" style="width:100%;" ${best ? '' : 'disabled'} onclick="copyEcoCmd(${idx})">
-              ${best ? (eco.apply_label || '复制命令') + '（' + best.name + '）' : '等待测速完成'}
-            </button>
-          </div>`;
-      }).join('');
-    }
-
-    function copyEcoCmd(idx) {
-      const eco = stateData?.ecosystems?.[idx];
-      if (eco?.best?.apply_cmd) {
-        copyText(eco.best.apply_cmd, eco.title + ' (' + eco.best.name + ')');
-      }
+        card.querySelector('.card-title').textContent = eco.title;
+        const badge = card.querySelector('.best');
+        badge.classList.add(best ? 'ok' : 'direct');
+        badge.textContent = best ? `${best.name} ${best.latency_ms}ms` : '测速中';
+        card.querySelector('.card-desc').textContent = eco.note;
+        const toggle = card.querySelector('input');
+        if (eco.supports_toggle) {
+          toggle.checked = !!enabledMap[eco.id];
+          toggle.disabled = !best && !toggle.checked;
+          toggle.addEventListener('change', () => toggleEco(eco.id, eco.title, toggle.checked));
+        } else {
+          toggle.closest('label').replaceWith(makeBadge('手动粘贴', 'direct'));
+        }
+        const mirrors = card.querySelector('.mirrors');
+        for (const mirror of eco.mirrors) {
+          const row = document.createElement('div');
+          row.className = 'mirror-row';
+          row.style.color = mirror.ok ? '#cbd5e1' : '#64748b';
+          const latency = document.createElement('span');
+          latency.textContent = mirror.ok ? `${mirror.latency_ms} ms` : (mirror.latency_ms ? '不可用' : '测速中...');
+          row.append(mirror.name, latency);
+          mirrors.append(row);
+        }
+        const button = card.querySelector('button');
+        button.disabled = !best;
+        button.textContent = best ? `${eco.apply_label || '复制命令'}（${best.name}）` : '等待测速完成';
+        if (best) button.addEventListener('click', () => copyText(best.apply_cmd, `${eco.title} (${best.name})`));
+        return card;
+      }));
     }
 
     function selectCap(cap, btn) {
@@ -461,63 +467,60 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       return allUnprobed ? '正在测速中...' : '暂无可用镜像（直连兜底）';
     }
 
+    function makeBadge(text, kind) {
+      const badge = document.createElement('span');
+      badge.className = 'badge ' + kind;
+      badge.textContent = text;
+      return badge;
+    }
+
     function renderNodes() {
-      if (!stateData) return;
-      const cap = stateData.capabilities.find(c => c.capability === activeCap);
+      const cap = stateData?.capabilities.find(c => c.capability === activeCap);
       const tbody = document.getElementById('node-rows');
-      tbody.innerHTML = '';
-      if (!cap) return;
-      for (const n of cap.nodes) {
-        tbody.innerHTML += `
-          <tr>
-            <td>${n.id}</td>
-            <td>${n.group}</td>
-            <td><span class="badge ${n.ok ? 'ok' : 'bad'}">${n.ok ? 'OK' : 'DOWN'}</span></td>
-            <td>${n.ok ? n.latency_ms + ' ms' : '-'}</td>
-            <td>${n.ok ? fmtSpeed(n.throughput_bps) : '-'}</td>
-            <td>${n.score.toFixed(1)}</td>
-            <td>${n.reason || '-'}</td>
-          </tr>`;
+      tbody.replaceChildren();
+      for (const node of cap?.nodes || []) {
+        const row = tbody.insertRow();
+        row.insertCell().textContent = node.id;
+        row.insertCell().textContent = node.group;
+        row.insertCell().append(makeBadge(node.ok ? 'OK' : 'DOWN', node.ok ? 'ok' : 'bad'));
+        row.insertCell().textContent = node.ok ? node.latency_ms + ' ms' : '-';
+        row.insertCell().textContent = node.ok ? fmtSpeed(node.throughput_bps) : '-';
+        row.insertCell().textContent = node.score.toFixed(1);
+        row.insertCell().textContent = node.reason || '-';
+      }
+    }
+
+    function renderLogRows(tbody, records, detailed) {
+      tbody.replaceChildren();
+      if (!records.length) {
+        const cell = tbody.insertRow().insertCell();
+        cell.colSpan = detailed ? 6 : 5;
+        cell.className = 'empty-log';
+        cell.textContent = detailed ? '当前筛选条件下暂无日志' : '暂无请求记录，可点击「验证加速」生成记录';
+      }
+      for (const record of records) {
+        const row = tbody.insertRow();
+        row.insertCell().textContent = fmtTime(record.ts_secs);
+        row.insertCell().textContent = record.method;
+        const target = row.insertCell();
+        target.className = 'log-target';
+        target.textContent = record.target;
+        row.insertCell().append(makeBadge(record.via, record.accelerated ? 'ok' : 'direct'));
+        row.insertCell().textContent = record.status;
+        if (detailed) row.insertCell().textContent = record.note;
       }
     }
 
     function renderLogs() {
       const logs = stateData?.traffic || [];
-      const recentEl = document.getElementById('recent-rows');
-      const allEl = document.getElementById('all-log-rows');
-
-      if (logs.length === 0) {
-        recentEl.innerHTML = '<tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无请求记录，可点击上方「验证加速」或执行 winget / git clone 实时查看</td></tr>';
-      } else {
-        recentEl.innerHTML = logs.slice(0, 6).map(r => `
-          <tr>
-            <td>${fmtTime(r.ts_secs)}</td>
-            <td>${r.method}</td>
-            <td style="max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.target}</td>
-            <td><span class="badge ${r.accelerated ? 'ok' : 'direct'}">${r.via}</span></td>
-            <td>${r.status}</td>
-          </tr>`).join('');
-      }
-
+      renderLogRows(document.getElementById('recent-rows'), logs.slice(0, 6), false);
       const filtered = logs.filter(r => {
         if (logFilter === 'accel') return r.accelerated;
         if (logFilter === 'direct') return !r.accelerated;
         if (logFilter === 'err') return r.status >= 400;
         return true;
       });
-      if (filtered.length === 0) {
-        allEl.innerHTML = '<tr><td colspan="6" style="color:var(--muted);text-align:center;">当前筛选条件下暂无日志</td></tr>';
-      } else {
-        allEl.innerHTML = filtered.map(r => `
-          <tr>
-            <td>${fmtTime(r.ts_secs)}</td>
-            <td>${r.method}</td>
-            <td style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.target}</td>
-            <td><span class="badge ${r.accelerated ? 'ok' : 'direct'}">${r.via}</span></td>
-            <td>${r.status}</td>
-            <td>${r.note}</td>
-          </tr>`).join('');
-      }
+      renderLogRows(document.getElementById('all-log-rows'), filtered, true);
     }
 
     async function loadStatus() {
@@ -526,16 +529,9 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       const env = stateData.env || {};
 
       const directBadge = document.getElementById('direct-badge');
-      if (stateData.direct_preferred) {
-        directBadge.textContent = `直连优先 (${stateData.direct_github_ms}ms)`;
-        directBadge.className = 'badge ok';
-      } else if (stateData.direct_github_ms != null) {
-        directBadge.textContent = `直连 ${stateData.direct_github_ms}ms · 加速模式`;
-        directBadge.className = 'badge direct';
-      } else {
-        directBadge.textContent = '加速模式';
-        directBadge.className = 'badge direct';
-      }
+      const direct = (stateData.direct_capabilities || []).join('、');
+      directBadge.textContent = direct ? `直连优先 · ${direct}` : '镜像优先';
+      directBadge.className = 'badge ' + (direct ? 'ok' : 'direct');
 
       document.getElementById('banner-guide').classList.toggle('hidden', !!env.ca_installed && (env.github_accel_enabled || env.git_accel_enabled));
       document.getElementById('banner-proxy').classList.toggle('hidden', !env.global_proxy_enabled);
@@ -568,3 +564,22 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::INDEX_HTML;
+
+    #[test]
+    fn status_renderers_do_not_parse_dynamic_html_or_event_attributes() {
+        let (_, script) = INDEX_HTML.split_once("<script>").unwrap();
+        for sink in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "setAttribute('on",
+        ] {
+            assert!(!script.contains(sink), "unexpected markup sink: {sink}");
+        }
+    }
+}

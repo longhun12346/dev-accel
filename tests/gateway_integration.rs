@@ -2,18 +2,19 @@ use dev_accel::core::builtins::default_nodes;
 use dev_accel::core::probe::Prober;
 use dev_accel::core::scheduler::Scheduler;
 use dev_accel::gateway::server::GatewayServer;
-use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::net::TcpListener;
 
-fn pick_free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().unwrap().port()
+async fn bind_listener() -> (TcpListener, u16) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
 }
 
 #[tokio::test]
 async fn test_gateway_http_endpoints_and_csrf_token_guard() {
-    let port = pick_free_port();
+    let (listener, port) = bind_listener().await;
     let prober = Prober::new(Duration::from_secs(3)).unwrap();
     let scheduler = Arc::new(Scheduler::new(default_nodes(), prober));
     let server = Arc::new(GatewayServer::new(scheduler, port).unwrap());
@@ -22,7 +23,7 @@ async fn test_gateway_http_endpoints_and_csrf_token_guard() {
     let server_task = tokio::spawn({
         let s = Arc::clone(&server);
         async move {
-            let _ = s.run().await;
+            let _ = s.run_on(listener).await;
         }
     });
 
@@ -60,7 +61,11 @@ async fn test_gateway_http_endpoints_and_csrf_token_guard() {
     assert!(html.contains("dev-accel 控制台"));
 
     // 4. /api/status 返回结构化 JSON
-    let st = client.get(format!("{base}/api/status")).send().await.unwrap();
+    let st = client
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(st.status(), 200);
     let st_json: serde_json::Value = st.json().await.unwrap();
     assert!(st_json["capabilities"].is_array());
@@ -91,6 +96,15 @@ async fn test_gateway_http_endpoints_and_csrf_token_guard() {
         .await
         .unwrap();
     assert_eq!(ok_tok.status(), 404);
+
+    let oversized = client
+        .post(format!("{base}/api/env/github"))
+        .header("X-Dev-Accel-Token", &valid_token)
+        .body(vec![b' '; 65_537])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), 413);
 
     // 6b. 控制 API 参数校验：缺少 enabled 字段返回 400
     let bad_body = client
@@ -190,10 +204,7 @@ async fn test_gateway_http_endpoints_and_csrf_token_guard() {
         assert_eq!(git_guard.status(), 500);
         let err_json: serde_json::Value = git_guard.json().await.unwrap();
         assert!(
-            err_json["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("根证书"),
+            err_json["error"].as_str().unwrap_or("").contains("根证书"),
             "error message should mention 根证书, got {err_json}"
         );
     }
@@ -204,7 +215,7 @@ async fn test_gateway_http_endpoints_and_csrf_token_guard() {
 /// GET /api/status 的结构契约测试：字段缺失会直接破坏 Web 面板
 #[tokio::test]
 async fn test_status_api_response_contract() {
-    let port = pick_free_port();
+    let (listener, port) = bind_listener().await;
     let prober = Prober::new(Duration::from_secs(3)).unwrap();
     let scheduler = Arc::new(Scheduler::new(default_nodes(), prober));
     let server = Arc::new(GatewayServer::new(scheduler, port).unwrap());
@@ -212,7 +223,7 @@ async fn test_status_api_response_contract() {
     let server_task = tokio::spawn({
         let s = Arc::clone(&server);
         async move {
-            let _ = s.run().await;
+            let _ = s.run_on(listener).await;
         }
     });
 
@@ -239,7 +250,10 @@ async fn test_status_api_response_contract() {
 
     // 顶层契约
     for key in ["capabilities", "ecosystems", "env", "traffic"] {
-        assert!(st.get(key).is_some(), "status JSON missing top-level key {key}");
+        assert!(
+            st.get(key).is_some(),
+            "status JSON missing top-level key {key}"
+        );
     }
 
     // env 契约（Web 面板会直接读取这些字段）
@@ -276,7 +290,10 @@ async fn test_status_api_response_contract() {
         "git-clone",
         "docker-registry",
     ] {
-        assert!(caps.contains(&expected.to_string()), "missing capability {expected}");
+        assert!(
+            caps.contains(&expected.to_string()),
+            "missing capability {expected}"
+        );
     }
 
     // 每个节点必须带 throughput_bps 字段（用于展示下载速度）
@@ -299,13 +316,19 @@ async fn test_status_api_response_contract() {
         .map(|e| e["id"].as_str().unwrap().to_string())
         .collect();
     for expected in ["npm", "pypi", "cargo", "go", "hf", "rustup"] {
-        assert!(eco_ids.contains(&expected.to_string()), "missing ecosystem {expected}");
+        assert!(
+            eco_ids.contains(&expected.to_string()),
+            "missing ecosystem {expected}"
+        );
     }
     for eco in st["ecosystems"].as_array().unwrap() {
         assert!(eco.get("supports_toggle").is_some());
         // Cargo 必须标记为不支持一键开关（安全边界）
         if eco["id"] == "cargo" {
-            assert_eq!(eco["supports_toggle"], false, "cargo must not be auto-toggled");
+            assert_eq!(
+                eco["supports_toggle"], false,
+                "cargo must not be auto-toggled"
+            );
         }
     }
 

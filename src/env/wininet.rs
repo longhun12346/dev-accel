@@ -8,7 +8,22 @@ const WININET_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Interne
 #[cfg(windows)]
 const AUTO_CONFIG_VALUE: &str = "AutoConfigURL";
 #[cfg(windows)]
-const ROOT_CA_CN: &str = "dev-accel Local Root CA";
+fn root_thumbprint(path: &Path) -> Result<String> {
+    use std::io::BufReader;
+    let mut input = BufReader::new(std::fs::File::open(path)?);
+    let cert = rustls_pemfile::certs(&mut input)
+        .next()
+        .transpose()?
+        .ok_or_else(|| anyhow::anyhow!("missing root certificate"))?;
+    // Windows CertId uses the SHA-1 digest of DER as a store selector.
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, cert.as_ref());
+    Ok(digest.as_ref().iter().map(|b| format!("{b:02X}")).collect())
+}
+
+#[cfg(windows)]
+fn local_thumbprint() -> Result<String> {
+    root_thumbprint(&crate::env::runtime::default_app_data_dir().join("ca/root-ca.crt"))
+}
 
 /// 通知 Windows WinINET 立即刷新代理设置（使 PAC 变更对浏览器和 winget 立刻生效）
 #[cfg(windows)]
@@ -42,12 +57,15 @@ pub fn get_pac_url() -> Result<Option<String>> {
     use winreg::RegKey;
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok(key) = hkcu.open_subkey(WININET_SUBKEY) else {
-        return Ok(None);
+    let key = match hkcu.open_subkey(WININET_SUBKEY) {
+        Ok(key) => key,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
     let val: String = match key.get_value(AUTO_CONFIG_VALUE) {
         Ok(v) => v,
-        Err(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
     let trimmed = val.trim();
     if trimmed.is_empty() {
@@ -123,7 +141,7 @@ pub fn restore_pac_url(entry: &TakeoverEntry) -> Result<bool> {
     match &entry.original_value {
         Some(orig) => key.set_value(AUTO_CONFIG_VALUE, orig)?,
         None => {
-            let _ = key.delete_value(AUTO_CONFIG_VALUE);
+            key.delete_value(AUTO_CONFIG_VALUE)?;
         }
     }
     notify_wininet_refresh();
@@ -138,8 +156,11 @@ pub fn restore_pac_url(_entry: &TakeoverEntry) -> Result<bool> {
 /// 检测本地 Root CA 是否已被当前用户受信任根存储信任
 #[cfg(windows)]
 pub fn is_user_root_ca_installed() -> bool {
+    let Ok(fingerprint) = local_thumbprint() else {
+        return false;
+    };
     silent_command("certutil")
-        .args(["-user", "-verifystore", "Root", ROOT_CA_CN])
+        .args(["-user", "-verifystore", "Root", &fingerprint])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -176,7 +197,7 @@ pub fn install_user_root_ca(_root_cert_path: &Path) -> Result<()> {
 #[cfg(windows)]
 pub fn uninstall_user_root_ca() -> Result<()> {
     let status = silent_command("certutil")
-        .args(["-user", "-delstore", "Root", ROOT_CA_CN])
+        .args(["-user", "-delstore", "Root", &local_thumbprint()?])
         .status()?;
     if !status.success() {
         anyhow::bail!("certutil failed to uninstall root CA from CurrentUser\\Root");
@@ -187,4 +208,23 @@ pub fn uninstall_user_root_ca() -> Result<()> {
 #[cfg(not(windows))]
 pub fn uninstall_user_root_ca() -> Result<()> {
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    #[test]
+    fn same_subject_certificates_have_distinct_store_selectors() {
+        let path =
+            std::env::temp_dir().join(format!("dev-accel-cert-{}.pem", rand::random::<u64>()));
+        let write_cert = || {
+            let ca = crate::env::ca::LocalCaBundle::generate().unwrap();
+            std::fs::write(&path, ca.root_cert_pem).unwrap();
+            root_thumbprint(&path).unwrap()
+        };
+        let first = write_cert();
+        assert_eq!(first.len(), 40);
+        assert_ne!(first, write_cert());
+        std::fs::remove_file(path).unwrap();
+    }
 }

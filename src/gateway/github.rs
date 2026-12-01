@@ -26,6 +26,17 @@ pub fn has_sensitive_auth(headers: &HeaderMap) -> bool {
         || headers.contains_key("x-github-token")
 }
 
+pub(crate) fn github_host(input: &str) -> Option<String> {
+    let authority = input.parse::<hyper::http::uri::Authority>().ok()?;
+    if authority.as_str().contains('@') || authority.port().is_some_and(|p| p.as_u16() != 443) {
+        return None;
+    }
+    let host = authority.host().to_ascii_lowercase();
+    GITHUB_WHITELIST_HOSTS
+        .contains(&host.as_str())
+        .then_some(host)
+}
+
 /// 对发往 GitHub 白名单域名的 HTTP 请求做路由决策
 pub fn decide_github_route(
     method: &hyper::Method,
@@ -37,41 +48,41 @@ pub fn decide_github_route(
         return RouteDecision::Direct("sensitive-auth-header");
     }
 
-    let host_lower = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
-    if !GITHUB_WHITELIST_HOSTS.contains(&host_lower.as_str()) {
+    let Some(host_lower) = github_host(host) else {
         return RouteDecision::Direct("not-in-whitelist");
-    }
-
-    // 严禁代理 Git 写操作 (push)
-    if path_and_query.contains("git-receive-pack") {
+    };
+    let Ok(uri) = path_and_query.parse::<hyper::http::uri::PathAndQuery>() else {
+        return RouteDecision::Direct("invalid-path");
+    };
+    let path = uri.path();
+    let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+    let read = *method == hyper::Method::GET || *method == hyper::Method::HEAD;
+    if parts.last() == Some(&"git-receive-pack") {
         return RouteDecision::Direct("git-receive-pack-push");
     }
-
-    // Git 公开仓库 clone / fetch
+    if host_lower == "github.com"
+        && matches!(parts.as_slice(), [_, _, "info", "refs"])
+        && *method == hyper::Method::GET
+        && uri.query() == Some("service=git-upload-pack")
+    {
+        return RouteDecision::Accelerate(Capability::GitClone);
+    }
+    // Additional query parameters may contain credentials or signed download URLs.
+    if uri.query().is_some() {
+        return RouteDecision::Direct("query-parameters");
+    }
     if host_lower == "github.com" {
-        let is_git_info_refs = *method == hyper::Method::GET
-            && path_and_query.contains("/info/refs")
-            && path_and_query.contains("service=git-upload-pack");
-        let is_git_upload_pack =
-            *method == hyper::Method::POST && path_and_query.ends_with("/git-upload-pack");
-
-        if is_git_info_refs || is_git_upload_pack {
-            return RouteDecision::Accelerate(Capability::GitClone);
-        }
-
-        // Release / Archive / Raw 下载路径
-        if *method == hyper::Method::GET || *method == hyper::Method::HEAD {
-            if path_and_query.contains("/releases/download/")
-                || path_and_query.contains("/archive/")
-            {
-                return RouteDecision::Accelerate(Capability::GithubRelease);
+        return match parts.as_slice() {
+            [_, _, "git-upload-pack"] if *method == hyper::Method::POST => {
+                RouteDecision::Accelerate(Capability::GitClone)
             }
-            if path_and_query.contains("/raw/") {
-                return RouteDecision::Accelerate(Capability::GithubRaw);
+            [_, _, "releases", "download", _, _, ..] | [_, _, "archive", _, ..] if read => {
+                RouteDecision::Accelerate(Capability::GithubRelease)
             }
-            return RouteDecision::Direct("github-web-or-api");
-        }
-        return RouteDecision::Direct("unsupported-method");
+            [_, _, "raw", _, ..] if read => RouteDecision::Accelerate(Capability::GithubRaw),
+            _ if read => RouteDecision::Direct("github-web-or-api"),
+            _ => RouteDecision::Direct("unsupported-method"),
+        };
     }
 
     // raw.githubusercontent.com
@@ -94,6 +105,21 @@ mod tests {
     use super::*;
     use hyper::header::{HeaderValue, AUTHORIZATION, COOKIE};
     use hyper::Method;
+
+    #[test]
+    fn routing_uses_path_segments_and_keeps_signed_queries_direct() {
+        let empty = HeaderMap::new();
+        for path in [
+            "/a/b/issues?next=/archive/x",
+            "/a/b/releases/download/v1/x?signature=example",
+            "/a/b/info/refs?other=service=git-upload-pack",
+        ] {
+            assert!(matches!(
+                decide_github_route(&Method::GET, "github.com", path, &empty),
+                RouteDecision::Direct(_)
+            ));
+        }
+    }
 
     #[test]
     fn test_route_security_and_classification() {
@@ -189,7 +215,7 @@ mod tests {
         );
         // 大小写不敏感
         assert_eq!(
-            decide_github_route(&Method::GET, "GitHub.COM", "/a/archive/main.zip", &empty),
+            decide_github_route(&Method::GET, "GitHub.COM", "/a/b/archive/main.zip", &empty),
             RouteDecision::Accelerate(Capability::GithubRelease)
         );
         // 非白名单（含相似钓鱼域名）必须直连
@@ -256,7 +282,7 @@ mod tests {
         // PUT / DELETE 等写方法必须直连
         for m in [Method::PUT, Method::DELETE, Method::PATCH] {
             assert_eq!(
-                decide_github_route(&m, "github.com", "/a/archive/main.zip", &empty),
+                decide_github_route(&m, "github.com", "/a/b/archive/main.zip", &empty),
                 RouteDecision::Direct("unsupported-method"),
                 "method {m} must be direct"
             );

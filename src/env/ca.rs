@@ -34,7 +34,10 @@ impl LocalCaBundle {
         inter_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         inter_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let mut inter_dn = DistinguishedName::new();
-        inter_dn.push(DnType::CommonName, "dev-accel GitHub Scoped Intermediate CA");
+        inter_dn.push(
+            DnType::CommonName,
+            "dev-accel GitHub Scoped Intermediate CA",
+        );
         inter_dn.push(DnType::OrganizationName, "dev-accel");
         inter_params.distinguished_name = inter_dn;
 
@@ -96,7 +99,10 @@ impl LocalCaBundle {
         let mut inter_params = CertificateParams::default();
         inter_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         let mut inter_dn = DistinguishedName::new();
-        inter_dn.push(DnType::CommonName, "dev-accel GitHub Scoped Intermediate CA");
+        inter_dn.push(
+            DnType::CommonName,
+            "dev-accel GitHub Scoped Intermediate CA",
+        );
         inter_dn.push(DnType::OrganizationName, "dev-accel");
         inter_params.distinguished_name = inter_dn;
         let inter_cert = inter_params.self_signed(&inter_key)?;

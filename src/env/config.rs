@@ -51,7 +51,7 @@ impl UserConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        crate::env::state::atomic_write(path, &serde_json::to_vec_pretty(self)?)?;
         Ok(())
     }
 }
@@ -117,13 +117,10 @@ pub async fn fetch_remote_mirrors(
                 if let Ok(nodes) = resp.json::<Vec<MirrorNode>>().await {
                     if !nodes.is_empty() {
                         let cache_path = default_remote_cache_path();
-                        if let Some(parent) = cache_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = std::fs::write(
+                        crate::env::state::atomic_write(
                             &cache_path,
-                            serde_json::to_string_pretty(&nodes).unwrap_or_default(),
-                        );
+                            &serde_json::to_vec_pretty(&nodes)?,
+                        )?;
                         return Ok(nodes);
                     }
                 }
@@ -209,12 +206,27 @@ mod tests {
             [Capability::GithubRelease],
         )];
         let cached = vec![
-            MirrorNode::new("n1", "https://cached-n1/", "cached", [Capability::GithubRelease]),
+            MirrorNode::new(
+                "n1",
+                "https://cached-n1/",
+                "cached",
+                [Capability::GithubRelease],
+            ),
             MirrorNode::new("n2", "https://cached-n2/", "cached", [Capability::GitClone]),
         ];
         let builtins = vec![
-            MirrorNode::new("n2", "https://builtin-n2/", "builtin", [Capability::GitClone]),
-            MirrorNode::new("n3", "https://builtin-n3/", "builtin", [Capability::DockerRegistry]),
+            MirrorNode::new(
+                "n2",
+                "https://builtin-n2/",
+                "builtin",
+                [Capability::GitClone],
+            ),
+            MirrorNode::new(
+                "n3",
+                "https://builtin-n3/",
+                "builtin",
+                [Capability::DockerRegistry],
+            ),
         ];
 
         let merged = merge_node_layers(custom, cached, builtins);

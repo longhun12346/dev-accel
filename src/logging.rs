@@ -23,8 +23,8 @@ pub fn init_logging() -> Result<PathBuf> {
 
     let file_appender = tracing_appender::rolling::daily(&log_dir, "dev-accel.log");
 
-    let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("dev_accel=info,warn"));
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("dev_accel=info,warn"));
 
     let stderr_layer = tracing_subscriber::fmt::layer()
         .with_target(true)

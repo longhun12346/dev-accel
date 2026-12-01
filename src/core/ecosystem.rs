@@ -228,7 +228,10 @@ pub async fn probe_all_ecosystems() -> Vec<EcosystemStatus> {
             .collect()
             .await;
 
-        results.sort_by(|a, b| b.ok.cmp(&a.ok).then_with(|| a.latency_ms.cmp(&b.latency_ms)));
+        results.sort_by(|a, b| {
+            b.ok.cmp(&a.ok)
+                .then_with(|| a.latency_ms.cmp(&b.latency_ms))
+        });
         let best = results.iter().find(|r| r.ok).cloned();
 
         out.push(EcosystemStatus {

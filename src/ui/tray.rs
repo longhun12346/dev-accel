@@ -11,8 +11,6 @@ pub fn spawn_tray_thread(
     rt_handle: tokio::runtime::Handle,
 ) {
     use crate::env::runtime::{default_runtime_path, open_in_browser};
-    use crate::env::state::EnvStateSnapshot;
-    use crate::env::watchdog::{default_state_path, restore_snapshot};
     use tracing::{info, warn};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -36,7 +34,8 @@ pub fn spawn_tray_thread(
         };
 
         let menu = Menu::new();
-        let item_status = MenuItem::new(format!("dev-accel 运行中 (127.0.0.1:{port})"), false, None);
+        let item_status =
+            MenuItem::new(format!("dev-accel 运行中 (127.0.0.1:{port})"), false, None);
         let item_open = MenuItem::new("打开 Web 控制台", true, None);
         let item_probe = MenuItem::new("立即重新测速", true, None);
         let item_restore = MenuItem::new("还原系统接管配置", true, None);
@@ -100,13 +99,13 @@ pub fn spawn_tray_thread(
                 } else if ev.id == restore_id {
                     let e = Arc::clone(&env_mgr);
                     rt_handle.spawn(async move {
-                        let _ = e.restore_all().await;
+                        if let Err(err) = e.restore_all().await {
+                            warn!(%err, "restore failed");
+                        }
                     });
                 } else if ev.id == quit_id {
-                    let state_path = default_state_path();
-                    if let Ok(Some(snap)) = EnvStateSnapshot::load_from(&state_path) {
-                        restore_snapshot(&snap);
-                        let _ = std::fs::remove_file(&state_path);
+                    if let Err(err) = rt_handle.block_on(env_mgr.restore_on_exit()) {
+                        warn!(%err, "restore on exit failed");
                     }
                     let _ = std::fs::remove_file(default_runtime_path());
                     std::process::exit(0);

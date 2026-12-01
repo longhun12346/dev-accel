@@ -96,5 +96,7 @@
     "group": "dockerproxy",
     "capabilities": ["docker-registry"],
     "priority_bias": 0
-  }
+  },
+  {"id":"gh.catmak.name","base_url":"https://gh.catmak.name/","group":"catmak","capabilities":["github-release","github-raw","git-clone"]},
+  {"id":"hub.1panel.dev","base_url":"https://hub.1panel.dev","group":"1panel","capabilities":["docker-registry"]}
 ]

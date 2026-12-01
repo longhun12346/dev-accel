@@ -12,12 +12,15 @@ pub fn get_user_env(name: &str) -> Result<Option<String>> {
     use winreg::RegKey;
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok(key) = hkcu.open_subkey(USER_ENV_SUBKEY) else {
-        return Ok(None);
+    let key = match hkcu.open_subkey(USER_ENV_SUBKEY) {
+        Ok(key) => key,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
     let val: String = match key.get_value(name) {
         Ok(v) => v,
-        Err(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
     let trimmed = val.trim();
     if trimmed.is_empty() {
@@ -77,7 +80,7 @@ pub fn restore_user_env(entry: &TakeoverEntry) -> Result<bool> {
     match &entry.original_value {
         Some(orig) => key.set_value(name, orig)?,
         None => {
-            let _ = key.delete_value(name);
+            key.delete_value(name)?;
         }
     }
     broadcast_env_change();
@@ -130,18 +133,15 @@ pub fn restore_npm_registry(entry: &TakeoverEntry) -> Result<bool> {
     if !entry.can_safely_restore(current.as_deref()) {
         return Ok(false);
     }
-    match &entry.original_value {
-        Some(orig) => {
-            let _ = silent_command("cmd")
-                .args(["/C", "npm", "config", "set", "registry", orig])
-                .status()?;
-        }
-        None => {
-            let _ = silent_command("cmd")
-                .args(["/C", "npm", "config", "delete", "registry"])
-                .status()?;
-        }
-    }
+    let status = match &entry.original_value {
+        Some(orig) => silent_command("cmd")
+            .args(["/C", "npm", "config", "set", "registry", orig])
+            .status()?,
+        None => silent_command("cmd")
+            .args(["/C", "npm", "config", "delete", "registry"])
+            .status()?,
+    };
+    anyhow::ensure!(status.success(), "npm 配置还原失败 ({status})");
     Ok(true)
 }
 
@@ -150,7 +150,7 @@ fn get_npm_registry() -> Result<Option<String>> {
         .args(["/C", "npm", "config", "get", "registry"])
         .output()?;
     if !out.status.success() {
-        return Ok(None);
+        anyhow::bail!("npm 配置读取失败 ({})", out.status);
     }
     let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if val.is_empty() || val == "undefined" {
@@ -181,18 +181,15 @@ pub fn restore_pip_index(entry: &TakeoverEntry) -> Result<bool> {
     if !entry.can_safely_restore(current.as_deref()) {
         return Ok(false);
     }
-    match &entry.original_value {
-        Some(orig) => {
-            let _ = silent_command("pip")
-                .args(["config", "set", "global.index-url", orig])
-                .status()?;
-        }
-        None => {
-            let _ = silent_command("pip")
-                .args(["config", "unset", "global.index-url"])
-                .status()?;
-        }
-    }
+    let status = match &entry.original_value {
+        Some(orig) => silent_command("pip")
+            .args(["config", "set", "global.index-url", orig])
+            .status()?,
+        None => silent_command("pip")
+            .args(["config", "unset", "global.index-url"])
+            .status()?,
+    };
+    anyhow::ensure!(status.success(), "pip 配置还原失败 ({status})");
     Ok(true)
 }
 
@@ -201,7 +198,13 @@ fn get_pip_index() -> Result<Option<String>> {
         .args(["config", "get", "global.index-url"])
         .output()?;
     if !out.status.success() {
-        return Ok(None);
+        if String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .any(|line| line.trim() == "ERROR: No such key - global.index-url")
+        {
+            return Ok(None);
+        }
+        anyhow::bail!("pip 配置读取失败 ({})", out.status);
     }
     let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if val.is_empty() {
@@ -233,23 +236,22 @@ pub fn restore_goproxy(entry: &TakeoverEntry) -> Result<bool> {
     if !entry.can_safely_restore(current.as_deref()) {
         return Ok(false);
     }
-    match &entry.original_value {
-        Some(orig) => {
-            let _ = silent_command("go")
-                .args(["env", "-w", &format!("GOPROXY={orig}")])
-                .status()?;
-        }
-        None => {
-            let _ = silent_command("go").args(["env", "-u", "GOPROXY"]).status()?;
-        }
-    }
+    let status = match &entry.original_value {
+        Some(orig) => silent_command("go")
+            .args(["env", "-w", &format!("GOPROXY={orig}")])
+            .status()?,
+        None => silent_command("go")
+            .args(["env", "-u", "GOPROXY"])
+            .status()?,
+    };
+    anyhow::ensure!(status.success(), "go 配置还原失败 ({status})");
     Ok(true)
 }
 
 fn get_goproxy() -> Result<Option<String>> {
     let out = silent_command("go").args(["env", "GOPROXY"]).output()?;
     if !out.status.success() {
-        return Ok(None);
+        anyhow::bail!("go 配置读取失败 ({})", out.status);
     }
     let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if val.is_empty() {

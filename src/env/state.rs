@@ -29,26 +29,129 @@ pub struct EnvStateSnapshot {
 
 impl EnvStateSnapshot {
     pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        atomic_write(path, &serde_json::to_vec_pretty(self)?)
+    }
+
+    pub fn persist(&self, path: &Path) -> anyhow::Result<()> {
+        if !self.entries.is_empty() {
+            return self.save_to(path);
         }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn restore_selected(
+        &mut self,
+        path: &Path,
+        selected: impl Fn(&str) -> bool,
+        mut restore: impl FnMut(&TakeoverEntry) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        let mut errors = Vec::new();
+        self.entries.retain(|entry| {
+            if !selected(&entry.key) {
+                return true;
+            }
+            match restore(entry) {
+                Ok(_) => false, // restored or changed by the user
+                Err(e) => {
+                    errors.push(format!("{}: {e}", entry.key));
+                    true
+                }
+            }
+        });
+        self.persist(path)?;
+        anyhow::ensure!(
+            errors.is_empty(),
+            "配置还原失败，已保留快照供重试：{}",
+            errors.join(", ")
+        );
         Ok(())
     }
 
     pub fn load_from(path: &Path) -> anyhow::Result<Option<Self>> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let raw = std::fs::read_to_string(path)?;
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         Ok(Some(serde_json::from_str(&raw)?))
     }
+}
+
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    use std::io::Write;
+    let tmp = path.with_extension(format!("{:016x}.tmp", rand::random::<u64>()));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(tmp);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_restore_survives_restart_and_retries_only_pending_entries() {
+        let path =
+            std::env::temp_dir().join(format!("dev-accel-restore-{}.json", rand::random::<u64>()));
+        let mut snap = EnvStateSnapshot {
+            pid: 42,
+            entries: ["done", "user-edited", "locked", "other"]
+                .map(|key| TakeoverEntry {
+                    key: key.into(),
+                    original_value: Some("before".into()),
+                    applied_value: "after".into(),
+                })
+                .to_vec(),
+        };
+        snap.save_to(&path).unwrap();
+        let result = snap.restore_selected(
+            &path,
+            |key| key != "other",
+            |entry| match entry.key.as_str() {
+                "done" => Ok(true),
+                "user-edited" => Ok(false),
+                "locked" => anyhow::bail!("temporarily locked"),
+                _ => unreachable!(),
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("locked"));
+        let mut pending = EnvStateSnapshot::load_from(&path).unwrap().unwrap();
+        assert_eq!(
+            pending
+                .entries
+                .iter()
+                .map(|e| e.key.as_str())
+                .collect::<Vec<_>>(),
+            ["locked", "other"]
+        );
+        pending
+            .restore_selected(
+                &path,
+                |_| true,
+                |e| {
+                    assert_eq!(e.original_value.as_deref(), Some("before"));
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert!(!path.exists());
+    }
 
     #[test]
     fn test_safe_restore_guard() {

@@ -3,10 +3,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use dev_accel::core::{
-    builtins::default_nodes,
-    model::Capability,
-    probe::Prober,
-    scheduler::Scheduler,
+    builtins::default_nodes, model::Capability, probe::Prober, scheduler::Scheduler,
 };
 use dev_accel::env::config::{
     default_config_path, fetch_remote_mirrors, load_merged_nodes, UserConfig,
@@ -15,7 +12,8 @@ use dev_accel::env::doctor::run_doctor;
 use dev_accel::env::runtime::{default_runtime_path, open_in_browser, RuntimeInfo};
 use dev_accel::env::state::EnvStateSnapshot;
 use dev_accel::env::watchdog::{
-    default_state_path, is_process_alive, restore_snapshot, run_watchdog_loop, spawn_watchdog,
+    default_state_path, is_process_alive, lock_recovery, restore_snapshot, run_watchdog_loop,
+    spawn_watchdog,
 };
 use dev_accel::gateway::server::GatewayServer;
 use dev_accel::logging::init_logging;
@@ -26,10 +24,23 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 #[derive(Parser)]
-#[command(name = "dev-accel", version, about = "面向 Windows 开发者的常驻型本地智能加速网关")]
+#[command(
+    name = "dev-accel",
+    version,
+    about = "面向 Windows 开发者的常驻型本地智能加速网关"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ProbeFilter {
+    All,
+    Release,
+    Raw,
+    Git,
+    Docker,
 }
 
 #[derive(Subcommand)]
@@ -38,7 +49,7 @@ enum Commands {
     Probe {
         /// 仅探测指定能力（all / release / raw / git / docker）
         #[arg(long, default_value = "all")]
-        cap: String,
+        cap: ProbeFilter,
     },
     /// 启动本地统一加速网关（CONNECT MITM、/ui、/pac、/v2/ Docker 网关、/gh/ GitHub 转发）
     Serve {
@@ -85,7 +96,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Some(Commands::Probe { cap }) => run_probe(&cap).await?,
+        Some(Commands::Probe { cap }) => run_probe(cap).await?,
         Some(Commands::Serve {
             port,
             no_tray,
@@ -94,10 +105,14 @@ async fn main() -> Result<()> {
         Some(Commands::Doctor) => run_doctor()?,
         Some(Commands::Restore) => {
             let path = default_state_path();
+            let _recovery_lock = lock_recovery(&path)?;
             match EnvStateSnapshot::load_from(&path)? {
-                Some(snap) => {
-                    restore_snapshot(&snap);
-                    let _ = std::fs::remove_file(&path);
+                Some(mut snap) => {
+                    anyhow::ensure!(
+                        !is_process_alive(snap.pid),
+                        "网关仍在运行，请从面板还原配置"
+                    );
+                    restore_snapshot(&mut snap, &path)?;
                     println!("已按 {} 执行安全还原并清理快照。", path.display());
                 }
                 None => println!("未发现遗留状态快照 ({})，无需还原。", path.display()),
@@ -117,23 +132,28 @@ async fn main() -> Result<()> {
 
 async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
     // 1. 单实例检测：若已有存活实例，直接唤起其 Web 面板并退出
+    let state_path = default_state_path();
+    let recovery_lock = lock_recovery(&state_path)?;
     let runtime_path = default_runtime_path();
     if let Ok(Some(rt)) = RuntimeInfo::load_from(&runtime_path) {
         if rt.pid != std::process::id() && is_process_alive(rt.pid) {
-            println!("dev-accel 已在运行 (pid={})，正在打开控制台: {}", rt.pid, rt.ui_url);
+            println!(
+                "dev-accel 已在运行 (pid={})，正在打开控制台: {}",
+                rt.pid, rt.ui_url
+            );
             open_in_browser(&rt.ui_url);
             return Ok(());
         }
     }
 
     // 2. 启动前清理异常断电遗留的旧状态快照
-    let state_path = default_state_path();
-    if let Ok(Some(stale)) = EnvStateSnapshot::load_from(&state_path) {
-        if !is_process_alive(stale.pid) {
-            warn!(stale_pid = stale.pid, "found stale state snapshot, restoring");
-            restore_snapshot(&stale);
-            let _ = std::fs::remove_file(&state_path);
-        }
+    if let Some(mut stale) = EnvStateSnapshot::load_from(&state_path)? {
+        anyhow::ensure!(!is_process_alive(stale.pid), "现有网关仍持有配置快照");
+        warn!(
+            stale_pid = stale.pid,
+            "found stale state snapshot, restoring"
+        );
+        restore_snapshot(&mut stale, &state_path)?;
     }
 
     let prober = Prober::new(Duration::from_secs(8))?;
@@ -146,13 +166,14 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
 
     // 3. 写入 runtime.json 并拉起独立看门狗子进程
     let pid = std::process::id();
-    let _ = RuntimeInfo {
+    RuntimeInfo {
         pid,
         port,
         ui_url: ui_url.clone(),
     }
-    .save_to(&runtime_path);
-    let _ = spawn_watchdog(pid, &state_path);
+    .save_to(&runtime_path)?;
+    spawn_watchdog(pid, &state_path)?;
+    drop(recovery_lock);
 
     // 4. 自动按上次保存的偏好恢复开启加速项（已装根证书时）
     server.env_manager().apply_saved_preferences().await;
@@ -211,7 +232,7 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
     println!("  - GitHub 转发:    http://127.0.0.1:{port}/gh/https://github.com/...");
 
     // 4. 优雅退出监听（Ctrl+C 时主动还原快照并清理 runtime.json）
-    let state_path_for_exit = state_path.clone();
+    let env_mgr = server.env_manager();
     let runtime_path_for_exit = runtime_path.clone();
     tokio::select! {
         res = server.run() => {
@@ -220,23 +241,20 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
         }
         _ = tokio::signal::ctrl_c() => {
             println!("\n收到退出信号，正在安全还原系统接管配置...");
-            if let Ok(Some(snap)) = EnvStateSnapshot::load_from(&state_path_for_exit) {
-                restore_snapshot(&snap);
-                let _ = std::fs::remove_file(&state_path_for_exit);
-            }
+            let result = env_mgr.restore_on_exit().await;
             let _ = std::fs::remove_file(&runtime_path_for_exit);
-            Ok(())
+            result
         }
     }
 }
 
-async fn run_probe(cap_filter: &str) -> Result<()> {
+async fn run_probe(cap_filter: ProbeFilter) -> Result<()> {
     let caps = match cap_filter {
-        "release" => vec![Capability::GithubRelease],
-        "raw" => vec![Capability::GithubRaw],
-        "git" => vec![Capability::GitClone],
-        "docker" => vec![Capability::DockerRegistry],
-        _ => vec![
+        ProbeFilter::Release => vec![Capability::GithubRelease],
+        ProbeFilter::Raw => vec![Capability::GithubRaw],
+        ProbeFilter::Git => vec![Capability::GitClone],
+        ProbeFilter::Docker => vec![Capability::DockerRegistry],
+        ProbeFilter::All => vec![
             Capability::GithubRelease,
             Capability::GithubRaw,
             Capability::GitClone,

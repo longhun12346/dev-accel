@@ -43,16 +43,26 @@ pub fn run_doctor() -> Result<()> {
         .unwrap_or_else(|| "<默认/未配置>".into());
     println!("[INFO] winget network.downloader: {wg_dl}");
 
-    let pac = get_pac_url().ok().flatten().unwrap_or_else(|| "<未设置>".into());
+    let pac = get_pac_url()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "<未设置>".into());
     println!("[INFO] WinINET AutoConfigURL:     {pac}");
     if is_global_proxy_enabled() {
         println!("[WARN] 检测到系统已开启全局代理（ProxyEnable=1），请注意与 PAC 冲突");
     }
     println!(
         "[INFO] 受限本地根证书信任状态:    {}",
-        if is_user_root_ca_installed() { "已信任" } else { "未安装" }
+        if is_user_root_ca_installed() {
+            "已信任"
+        } else {
+            "未安装"
+        }
     );
-    println!("[INFO] 运行日志文件路径:          {}", default_log_path().display());
+    println!(
+        "[INFO] 运行日志文件路径:          {}",
+        default_log_path().display()
+    );
 
     // 4. 检查是否存在异常退出遗留的接管状态快照
     let state_path = default_state_path();
