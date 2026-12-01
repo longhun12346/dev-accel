@@ -10,7 +10,8 @@ if (-not (Test-Path $ExePath)) {
 }
 
 Write-Host "=== dev-accel Live E2E Acceptance ($ExePath) ===" -ForegroundColor Cyan
-$rtPath = "$env:LOCALAPPDATA\dev-accel\runtime.json"
+$dataHome = if ($env:DEV_ACCEL_HOME) { $env:DEV_ACCEL_HOME } else { "$env:LOCALAPPDATA\dev-accel" }
+$rtPath = Join-Path $dataHome "runtime.json"
 $proc = Start-Process -FilePath $ExePath -ArgumentList "serve", "--port", "$Port", "--no-tray" -PassThru
 
 try {
