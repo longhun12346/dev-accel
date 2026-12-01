@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::Mutex;
+
+static ATOMIC_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 单项外部配置接管快照：
 /// 仅当还原时当前系统值仍等于 `applied_value` 才执行回滚，绝不覆盖用户在运行期间手工做出的新修改。
@@ -82,6 +85,9 @@ impl EnvStateSnapshot {
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let _guard = ATOMIC_WRITE_LOCK
+        .lock()
+        .expect("atomic write mutex poisoned");
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -91,6 +97,13 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
+    #[cfg(windows)]
+    if path.exists() {
+        // Windows does not replace an existing file through rename while it
+        // is open by another reader. The process-wide lock prevents our own
+        // concurrent writers from observing the removal window.
+        std::fs::remove_file(path)?;
+    }
     file.persist(path)?;
     Ok(())
 }
