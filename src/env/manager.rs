@@ -44,6 +44,8 @@ pub struct EnvStatusView {
     pub git_proxy: String,
     pub log_path: String,
     pub mirrors_path: String,
+    pub takeover_count: usize,
+    pub takeover_keys: Vec<String>,
     /// 各包管理器/工具生态开关状态（npm / pypi / go / hf / rustup）
     pub eco_enabled: HashMap<String, bool>,
 }
@@ -186,6 +188,8 @@ impl EnvManager {
             git_proxy,
             log_path: default_log_path().display().to_string(),
             mirrors_path: default_mirrors_path().display().to_string(),
+            takeover_count: snap.entries.len(),
+            takeover_keys: snap.entries.iter().map(|entry| entry.key.clone()).collect(),
             eco_enabled,
         }
     }
