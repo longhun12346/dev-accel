@@ -59,6 +59,7 @@ async fn test_gateway_http_endpoints_and_csrf_token_guard() {
     assert_eq!(ui.status(), 200);
     let html = ui.text().await.unwrap();
     assert!(html.contains("dev-accel 控制台"));
+    assert!(html.contains("本机网络"));
 
     // 4. /api/status 返回结构化 JSON
     let no_status_token = client
@@ -315,6 +316,10 @@ async fn test_status_api_response_contract() {
 
     // 每个节点必须带 throughput_bps 字段（用于展示下载速度）
     for cap in st["capabilities"].as_array().unwrap() {
+        assert!(
+            cap.get("direct").is_some(),
+            "capability missing direct probe field"
+        );
         for node in cap["nodes"].as_array().unwrap() {
             assert!(
                 node.get("throughput_bps").is_some(),

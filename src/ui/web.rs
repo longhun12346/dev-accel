@@ -556,6 +556,32 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       const cap = stateData?.capabilities.find(c => c.capability === activeCap);
       const tbody = document.getElementById('node-rows');
       tbody.replaceChildren();
+      if (activeCap !== 'docker-registry') {
+        const direct = cap?.direct;
+        const row = tbody.insertRow();
+        row.insertCell().textContent = '直连';
+        row.insertCell().textContent = '本机网络';
+        let state;
+        let stateKind;
+        if (!direct) {
+          state = '待测速';
+          stateKind = 'direct';
+        } else if (direct.ok) {
+          state = direct.preferred ? '优先' : '可用';
+          stateKind = direct.preferred ? 'ok' : 'direct';
+        } else {
+          state = '不可用';
+          stateKind = 'bad';
+        }
+        row.insertCell().append(makeBadge(state, stateKind));
+        row.insertCell().textContent = direct?.ok ? direct.latency_ms + ' ms' : '-';
+        row.insertCell().textContent = direct?.ok ? fmtSpeed(direct.throughput_bps) : '-';
+        row.insertCell().textContent = '-';
+        const directNote = !direct
+          ? '等待直连探测'
+          : direct.reason || (direct.status_code ? `HTTP ${direct.status_code}` : (direct.preferred ? '直连优先' : '直连可用'));
+        row.insertCell().textContent = directNote;
+      }
       for (const node of cap?.nodes || []) {
         const row = tbody.insertRow();
         row.insertCell().textContent = node.id;

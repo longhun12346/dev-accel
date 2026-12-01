@@ -30,6 +30,17 @@ pub struct NodeStatusView {
 pub struct CapabilityStatusView {
     pub capability: String,
     pub nodes: Vec<NodeStatusView>,
+    pub direct: Option<DirectStatusView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DirectStatusView {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub throughput_bps: Option<u64>,
+    pub preferred: bool,
+    pub status_code: Option<u16>,
+    pub reason: Option<String>,
 }
 
 /// Limits apply to the sampled capability only.
@@ -92,11 +103,18 @@ impl Scheduler {
     }
 
     pub async fn should_prefer_direct_github(&self, cap: Capability) -> bool {
-        self.direct.read().await.get(&cap).is_some_and(|p| {
-            p.ok && p.latency_ms <= DIRECT_PREFERRED_THRESHOLD_MS
-                && (cap != Capability::GithubRelease
-                    || p.throughput_bps.unwrap_or(0) >= DIRECT_RELEASE_MIN_BPS)
-        })
+        self.direct
+            .read()
+            .await
+            .get(&cap)
+            .is_some_and(|probe| Self::direct_is_preferred(cap, probe))
+    }
+
+    fn direct_is_preferred(cap: Capability, probe: &ProbeOutcome) -> bool {
+        probe.ok
+            && probe.latency_ms <= DIRECT_PREFERRED_THRESHOLD_MS
+            && (cap != Capability::GithubRelease
+                || probe.throughput_bps.unwrap_or(0) >= DIRECT_RELEASE_MIN_BPS)
     }
 
     pub async fn mark_direct_unavailable(&self, cap: Capability) {
@@ -238,6 +256,7 @@ impl Scheduler {
         let now = Instant::now();
         let nodes = self.nodes.read().await;
         let health = self.health.read().await;
+        let direct = self.direct.read().await;
 
         let all_caps = [
             Capability::GithubRelease,
@@ -290,6 +309,14 @@ impl Scheduler {
                 CapabilityStatusView {
                     capability: cap.as_str().to_string(),
                     nodes: list,
+                    direct: direct.get(&cap).map(|probe| DirectStatusView {
+                        ok: probe.ok,
+                        latency_ms: probe.latency_ms,
+                        throughput_bps: probe.throughput_bps,
+                        preferred: Self::direct_is_preferred(cap, probe),
+                        status_code: probe.status_code,
+                        reason: probe.reason.clone(),
+                    }),
                 }
             })
             .collect()
@@ -354,6 +381,60 @@ mod tests {
                 .should_prefer_direct_github(Capability::GithubRaw)
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn status_snapshot_includes_direct_probe_results() {
+        let scheduler = Scheduler::new(vec![], Prober::new(Duration::from_secs(1)).unwrap());
+        scheduler
+            .record_direct_probes([
+                ProbeOutcome {
+                    node_id: "DIRECT".into(),
+                    capability: Capability::GithubRelease,
+                    ok: true,
+                    latency_ms: 120,
+                    throughput_bps: Some(DIRECT_RELEASE_MIN_BPS),
+                    status_code: Some(206),
+                    reason: None,
+                },
+                ProbeOutcome {
+                    node_id: "DIRECT".into(),
+                    capability: Capability::GithubRaw,
+                    ok: false,
+                    latency_ms: 80,
+                    throughput_bps: None,
+                    status_code: Some(429),
+                    reason: Some("rate-limited-429".into()),
+                },
+            ])
+            .await;
+
+        let snapshot = scheduler.status_snapshot().await;
+        let release = snapshot
+            .iter()
+            .find(|view| view.capability == "github-release")
+            .unwrap();
+        let direct = release.direct.as_ref().unwrap();
+        assert!(direct.ok);
+        assert!(direct.preferred);
+        assert_eq!(direct.latency_ms, 120);
+        assert_eq!(direct.throughput_bps, Some(DIRECT_RELEASE_MIN_BPS));
+        assert_eq!(direct.status_code, Some(206));
+
+        let raw = snapshot
+            .iter()
+            .find(|view| view.capability == "github-raw")
+            .unwrap();
+        let direct = raw.direct.as_ref().unwrap();
+        assert!(!direct.ok);
+        assert!(!direct.preferred);
+        assert_eq!(direct.reason.as_deref(), Some("rate-limited-429"));
+
+        let docker = snapshot
+            .iter()
+            .find(|view| view.capability == "docker-registry")
+            .unwrap();
+        assert!(docker.direct.is_none());
     }
 
     #[tokio::test]
