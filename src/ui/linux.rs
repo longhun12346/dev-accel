@@ -92,7 +92,7 @@ fn load_icon() -> anyhow::Result<ksni::Icon> {
     let (width, height) = image.dimensions();
     let mut data = image.into_raw();
     // The SNI protocol requires network-order ARGB, not image's RGBA.
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         pixel.rotate_right(1);
     }
     Ok(ksni::Icon {

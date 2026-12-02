@@ -146,9 +146,9 @@ pub fn run(
     PROXY
         .set(proxy.clone())
         .map_err(|_| anyhow::anyhow!("macOS event loop already started"))?;
-    MenuEvent::set_event_handler(Some(move |event| {
+    MenuEvent::set_event_handler(Some(Arc::new(move |event| {
         let _ = proxy.send_event(Event::Menu(event));
-    }));
+    })));
     let proxy = event_loop.create_proxy();
     runtime.spawn(async move {
         let result = gateway.await;
