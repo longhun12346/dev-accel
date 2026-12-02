@@ -70,7 +70,10 @@ async fn startup_output_does_not_disclose_dashboard_token() {
     let output = child.wait_with_output().unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stdout.contains("dev-accel open"), "{stdout}");
+    assert!(
+        stdout.contains("dev-accel open"),
+        "missing safe console instruction"
+    );
     for text in [stdout, stderr] {
         assert!(!text.contains(&token), "dashboard credential was disclosed");
         assert!(!text.contains("token="), "authenticated URL was disclosed");
