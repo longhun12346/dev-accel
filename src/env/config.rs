@@ -19,6 +19,9 @@ pub struct UserConfig {
     pub git_accel: bool,
     #[serde(default)]
     pub enabled_ecosystems: HashSet<String>,
+    /// Explicit opt-in to third-party Git refs/content; default Git is direct.
+    #[serde(default)]
+    pub public_git_repositories: HashSet<String>,
     /// 可选的远程候选池 JSON 地址（支持自举通过可用 GitHub 加速源拉取）
     #[serde(default)]
     pub remote_mirrors_url: Option<String>,
@@ -102,9 +105,18 @@ pub async fn fetch_remote_mirrors(
         .build()?;
 
     let mut urls = vec![remote_url.to_string()];
-    if remote_url.starts_with("https://raw.githubusercontent.com/")
-        || remote_url.starts_with("https://github.com/")
-    {
+    let public_github_source = reqwest::Url::parse(remote_url).ok().is_some_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && matches!(
+                url.host_str(),
+                Some("github.com" | "raw.githubusercontent.com")
+            )
+    });
+    if public_github_source {
         for prefix in fallback_prefixes {
             let p = prefix.trim_end_matches('/');
             urls.push(format!("{p}/{remote_url}"));
@@ -128,7 +140,7 @@ pub async fn fetch_remote_mirrors(
         }
     }
 
-    anyhow::bail!("无法拉取远程候选池清单: {remote_url}")
+    anyhow::bail!("无法拉取远程候选池清单，请检查地址和网络连接")
 }
 
 /// 检测是否已开启 Windows 开机自启（使用 `winreg` 原生 API）
@@ -146,7 +158,7 @@ pub fn is_autostart_enabled() -> bool {
 
 #[cfg(not(windows))]
 pub fn is_autostart_enabled() -> bool {
-    false
+    crate::env::platform::is_autostart_enabled()
 }
 
 /// 设置或取消 Windows 开机静默自启（`"<exe>" serve --silent`）
@@ -168,8 +180,8 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn set_autostart(_enabled: bool) -> Result<()> {
-    Ok(())
+pub fn set_autostart(enabled: bool) -> Result<()> {
+    crate::env::platform::set_autostart(enabled)
 }
 
 #[cfg(test)]
@@ -183,6 +195,7 @@ mod tests {
             github_accel: true,
             git_accel: true,
             enabled_ecosystems: HashSet::new(),
+            public_git_repositories: HashSet::new(),
             remote_mirrors_url: Some("https://example.com/mirrors.json".into()),
         };
         cfg.enabled_ecosystems.insert("npm".into());

@@ -1,10 +1,10 @@
 # dev-accel
 
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows)](https://github.com)
+[![CI](https://github.com/longhun12346/dev-accel/actions/workflows/ci.yml/badge.svg)](https://github.com/longhun12346/dev-accel/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)](Cargo.toml)
 
-面向 Windows 开发者的常驻型本地智能加速网关。单文件 ~4.1 MB，双击无黑框常驻托盘，零外部依赖。
+面向 Windows、macOS 与 Linux 开发者的常驻型本地智能加速网关。Windows 支持无黑框托盘，macOS 和 Linux 使用系统托盘。
 
 ## 项目定位与目标
 
@@ -39,7 +39,9 @@
 
 ### 环境要求
 - Windows 10/11
-- Rust 工具链（`rustc` / `cargo`）
+- macOS（Apple Silicon 和 Intel，CI 使用 macOS 15）
+- Linux x86_64，使用 StatusNotifierItem 托盘和 systemd 用户会话时提供完整桌面集成
+- Rust 1.92 或更新的稳定工具链（`rustc` / `cargo`）
 
 ### 构建与运行
 
@@ -48,7 +50,7 @@
 cargo run -- probe
 cargo run -- probe --cap docker
 
-# 2. 启动本地统一智能加速网关（默认监听 127.0.0.1:18080，带 Windows 系统托盘）
+# 2. 启动本地统一智能加速网关（默认监听 127.0.0.1:18080）
 cargo run -- serve
 cargo run -- serve --port 18080 --no-tray
 
@@ -58,6 +60,31 @@ cargo run -- doctor
 # 4. 网关退出后还原遗留配置；失败项保留原值，可在排除故障后再次运行
 cargo run -- restore
 ```
+
+### 安全默认与公开仓库显式选择
+
+- Git Clone 默认直连，包括私有仓库的首次未认证请求。要允许社区镜像处理特定公开仓库，在应用数据目录的 `config.json` 中添加 `"public_git_repositories": ["owner/repo"]`，然后重启网关。启用 Git 代理开关本身不会扩大此列表；凭证、查询参数和 push 的直连规则优先。
+- 社区镜像可改写 refs 和下载内容，Git 对象哈希并不证明 refs 属于 GitHub 的预期版本。只为接受此风险的公开仓库显式启用；重要发布请校验签名与上游校验和。
+- Docker 的上游、鉴权及重定向 URL 要求 HTTPS 和公共网络地址，DNS 解析后再次检查连接地址。显式配置的数字 loopback Registry 只可访问自身同一 origin，不能转向其他本机端口。
+- 为避免环境代理绕过上述地址检查，Registry 请求不继承 `HTTP_PROXY` / `HTTPS_PROXY` 或系统代理。仅允许通过企业代理出网的环境可能没有可用 Registry 节点，需按控制台结果判断，不会自动绕过安全限制。
+- 操作日志和流量日志不记录 URL 查询参数或 userinfo；文件日志最多保留 7 份。
+- npm、pip、Go 与系统接管先持久化恢复记录，再写外部配置。生态偏好在首次测速完成后恢复；pip/uv 任一步失败均返回错误并回滚本次新增接管项。
+
+### macOS 使用说明
+
+- 将可执行文件放在固定位置后运行 `dev-accel serve`。菜单栏提供打开控制台、测速、还原和退出。登录自启动使用用户 LaunchAgent，在下次登录时启动该路径的程序。
+- 在已登录的桌面会话中，从控制台安装用户钥匙串根证书，再开启 GitHub 下载。macOS 可能要求授权修改当前网络位置中已启用服务的 PAC。授权失败时按控制台提示重试。如果异常退出后仍有快照，在登录会话执行 `dev-accel restore`。
+- 开启 HF、rustup 或 uv 镜像后，新启动的 GUI 应用可读取 `launchctl` 环境。终端执行 `source "$HOME/Library/Application Support/dev-accel/env.sh"` 加载当前选项。已打开的终端保留其原有环境，关闭开关后请新开终端。自定义 `DEV_ACCEL_HOME` 时请使用该目录下的 `env.sh`。
+- 在 macOS 和 Linux 上开启 Git 加速时，程序会为 `https://github.com` 同时设置代理和 `sslCAInfo`，保持 TLS 校验开启。关闭时按快照恢复这两项配置，保留使用期间手动修改的值。
+- macOS 发布包为按架构区分的命令行二进制压缩包。当前工作流未配置 Developer ID 签名或公证。
+
+### Linux 使用说明
+
+- Linux 托盘使用 `ksni` / D-Bus StatusNotifierItem，无需 GTK、libappindicator 开发库。KDE 通常原生支持；GNOME 需启用 AppIndicator / StatusNotifierItem 扩展。无托盘服务时仍可使用 Web 控制台，或显式添加 `--no-tray`。
+- GNOME 桌面在安装 `gsettings` 的 `org.gnome.system.proxy` schema 后支持 PAC。其他桌面环境仍可使用 `--no-tray` 和本地 `/pac` 网关，并在桌面网络设置中手动配置 PAC。
+- 用户根证书通过 `p11-kit trust` 写入 `~/.local/share/pki/trust/anchors`。缺少 `trust` 命令时控制台会显示不可用，不会写入系统证书目录。
+- systemd 用户会话用于环境变量和自启动。环境变量会写入应用数据目录下的 `env.sh` 和 `env.d/`，需要在新终端执行 `source`。应用不会修改 `.bashrc`、`.zshrc` 或其他 shell 配置文件。
+- Linux 发布包按 `x86_64-unknown-linux-gnu` 构建。Wayland/X11 托盘通过会话 D-Bus 提供，不依赖特定窗口系统。
 
 ### 本地网关接口（默认 `127.0.0.1:18080`）
 

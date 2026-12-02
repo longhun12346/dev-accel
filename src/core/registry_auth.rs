@@ -1,7 +1,7 @@
 use http_auth::parser::ChallengeParser;
 use reqwest::{
     header::{HeaderMap, WWW_AUTHENTICATE},
-    Client, Url,
+    Url,
 };
 use serde::Deserialize;
 
@@ -66,27 +66,53 @@ fn token_url(headers: &HeaderMap, scope: &str) -> Option<Url> {
 }
 
 pub(crate) async fn fetch(
-    client: &Client,
     headers: &HeaderMap,
     scope: &str,
     ua: &str,
+    origin: &str,
 ) -> Option<RegistryToken> {
-    client
-        .get(token_url(headers, scope)?)
+    let origin = Url::parse(origin).ok()?;
+    let url = token_url(headers, scope)?;
+    super::network::validate(&url, Some(&origin)).ok()?;
+    // Token endpoint may be a different public auth service. Its redirect
+    // chain is validated too; no client or registry credentials are attached.
+    let client =
+        super::network::client(std::time::Duration::from_secs(15), Some(&origin), true).ok()?;
+    let response = client
+        .get(url)
         .header(reqwest::header::USER_AGENT, ua)
         .send()
         .await
         .ok()?
         .error_for_status()
-        .ok()?
-        .json()
-        .await
-        .ok()
+        .ok()?;
+    serde_json::from_slice(
+        &super::network::bounded_bytes(response, 64 * 1024)
+            .await
+            .ok()?,
+    )
+    .ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn private_realm_is_rejected_before_network_access() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            WWW_AUTHENTICATE,
+            r#"Bearer realm="http://127.0.0.1:1/token""#.parse().unwrap(),
+        );
+        assert!(fetch(
+            &headers,
+            "repository:a/b:pull",
+            "test",
+            "https://registry.example"
+        )
+        .await
+        .is_none());
+    }
     #[test]
     fn selects_bearer_and_preserves_query_fields() {
         let mut h = HeaderMap::new();

@@ -1,7 +1,7 @@
 use crate::env::ca::LocalCaBundle;
 use crate::gateway::github::github_host;
 use anyhow::Result;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -36,13 +36,12 @@ impl TlsCertCache {
         let (leaf_pem, key_pem) = self.ca.issue_leaf_for_host(&host_lower)?;
         let chain_pem = format!("{leaf_pem}\n{}", self.ca.intermediate_cert_pem);
 
-        let mut cert_reader = Cursor::new(chain_pem.as_bytes());
-        let certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut cert_reader).collect::<std::result::Result<Vec<_>, _>>()?;
+        let cert_reader = Cursor::new(chain_pem.as_bytes());
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(cert_reader)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut key_reader = Cursor::new(key_pem.as_bytes());
-        let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)?
-            .ok_or_else(|| anyhow::anyhow!("missing private key in PEM"))?;
+        let key_reader = Cursor::new(key_pem.as_bytes());
+        let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_reader(key_reader)?;
 
         let cfg = ServerConfig::builder()
             .with_no_client_auth()

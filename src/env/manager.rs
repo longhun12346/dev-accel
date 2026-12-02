@@ -1,19 +1,16 @@
 use crate::env::ca::LocalCaBundle;
-use crate::env::config::{
-    default_config_path, default_mirrors_path, is_autostart_enabled, set_autostart, UserConfig,
+use crate::env::config::{default_config_path, default_mirrors_path, UserConfig};
+use crate::env::git::get_global_git_config;
+use crate::env::platform::{
+    self, global_proxy_enabled as is_global_proxy_enabled, install_ca as install_user_root_ca,
+    is_ca_installed as is_user_root_ca_installed, proxy_url as get_pac_url,
+    uninstall_ca as uninstall_user_root_ca,
 };
-use crate::env::git::{apply_git_github_proxy, get_global_git_config};
+use crate::env::platform::{is_autostart_enabled, set_autostart, takeover_env};
 use crate::env::runtime::default_app_data_dir;
-use crate::env::state::{EnvStateSnapshot, TakeoverEntry};
-use crate::env::user_env::{apply_goproxy, apply_npm_registry, apply_pip_index, apply_user_env};
+use crate::env::state::EnvStateSnapshot;
+use crate::env::user_env::takeover_tool;
 use crate::env::watchdog::{default_state_path, restore_entry, restore_snapshot};
-use crate::env::winget::{
-    apply_winget_wininet, default_winget_settings_path, get_winget_downloader,
-};
-use crate::env::wininet::{
-    apply_pac_url, get_pac_url, install_user_root_ca, is_global_proxy_enabled,
-    is_user_root_ca_installed, uninstall_user_root_ca,
-};
 use crate::logging::default_log_path;
 use anyhow::Result;
 use serde::Serialize;
@@ -35,6 +32,7 @@ struct CachedSystemProbe {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EnvStatusView {
+    pub platform: platform::Capabilities,
     pub ca_installed: bool,
     pub autostart_enabled: bool,
     pub global_proxy_enabled: bool,
@@ -46,6 +44,8 @@ pub struct EnvStatusView {
     pub git_proxy: String,
     pub log_path: String,
     pub mirrors_path: String,
+    pub takeover_count: usize,
+    pub takeover_keys: Vec<String>,
     /// 各包管理器/工具生态开关状态（npm / pypi / go / hf / rustup）
     pub eco_enabled: HashMap<String, bool>,
 }
@@ -58,6 +58,30 @@ pub struct EnvManager {
 }
 
 impl EnvManager {
+    /// Restore opt-in tool preferences only after healthy mirror selection.
+    /// CA availability must not prevent non-TLS-interception ecosystems.
+    pub async fn apply_saved_ecosystems(
+        &self,
+        ecosystems: &[crate::core::ecosystem::EcosystemStatus],
+    ) {
+        for ecosystem in ecosystems {
+            if ecosystem.supports_toggle {
+                if let Some(best) = &ecosystem.best.as_ref().filter(|best| best.ok) {
+                    if let Err(error) = self
+                        .set_ecosystem_accel_inner(
+                            &ecosystem.id,
+                            true,
+                            Some(&best.mirror_url),
+                            true,
+                        )
+                        .await
+                    {
+                        tracing::warn!(id = %ecosystem.id, %error, "生态偏好恢复失败，可从面板重试");
+                    }
+                }
+            }
+        }
+    }
     pub fn new(port: u16) -> Self {
         Self {
             port,
@@ -91,26 +115,20 @@ impl EnvManager {
         }
 
         // 在阻塞线程池中探测系统外部命令，避免阻塞 Tokio 事件循环
-        let probed = tokio::task::spawn_blocking(|| {
-            let wg_path = default_winget_settings_path();
-            CachedSystemProbe {
-                fetched_at: Instant::now(),
-                ca_installed: is_user_root_ca_installed(),
-                autostart_enabled: is_autostart_enabled(),
-                global_proxy_enabled: is_global_proxy_enabled(),
-                winget_downloader: get_winget_downloader(&wg_path)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "默认".into()),
-                pac_url: get_pac_url()
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "未设置".into()),
-                git_proxy: get_global_git_config("http.https://github.com.proxy")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "未设置".into()),
-            }
+        let probed = tokio::task::spawn_blocking(|| CachedSystemProbe {
+            fetched_at: Instant::now(),
+            ca_installed: is_user_root_ca_installed(),
+            autostart_enabled: is_autostart_enabled(),
+            global_proxy_enabled: is_global_proxy_enabled(),
+            winget_downloader: platform::winget_status(),
+            pac_url: get_pac_url()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "未设置".into()),
+            git_proxy: get_global_git_config("http.https://github.com.proxy")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "未设置".into()),
         })
         .await
         .unwrap_or_else(|_| CachedSystemProbe {
@@ -146,14 +164,8 @@ impl EnvManager {
         ) = self.read_system_probe().await;
 
         let snap = self.snapshot.lock().await;
-        let github_accel_enabled = snap
-            .entries
-            .iter()
-            .any(|e| e.key == "wininet:AutoConfigURL");
-        let git_accel_enabled = snap
-            .entries
-            .iter()
-            .any(|e| e.key == "git:http.https://github.com.proxy");
+        let github_accel_enabled = snap.entries.iter().any(|e| platform::github_key(&e.key));
+        let git_accel_enabled = snap.entries.iter().any(|e| platform::git_key(&e.key));
 
         let mut eco_enabled = HashMap::new();
         eco_enabled.insert(
@@ -188,6 +200,7 @@ impl EnvManager {
         );
 
         EnvStatusView {
+            platform: platform::capabilities(),
             ca_installed,
             autostart_enabled,
             global_proxy_enabled,
@@ -199,6 +212,8 @@ impl EnvManager {
             git_proxy,
             log_path: default_log_path().display().to_string(),
             mirrors_path: default_mirrors_path().display().to_string(),
+            takeover_count: snap.entries.len(),
+            takeover_keys: snap.entries.iter().map(|entry| entry.key.clone()).collect(),
             eco_enabled,
         }
     }
@@ -214,10 +229,21 @@ impl EnvManager {
         let cfg = UserConfig::load_or_default(&default_config_path());
         if is_user_root_ca_installed() {
             if cfg.github_accel {
-                let _ = self.set_github_accel(true).await;
+                let mut snapshot = self.snapshot.lock().await;
+                if let Err(error) = platform::resume_github(&mut snapshot, self.port) {
+                    tracing::warn!(%error, "请从面板重新开启 GitHub 下载加速");
+                }
             }
             if cfg.git_accel {
-                let _ = self.set_git_accel(true).await;
+                let mut snapshot = self.snapshot.lock().await;
+                let ca_path = default_app_data_dir().join("ca/root-ca.crt");
+                if let Err(error) = platform::apply_git(
+                    &mut snapshot,
+                    &format!("http://127.0.0.1:{}", self.port),
+                    &ca_path,
+                ) {
+                    tracing::warn!(%error, "请从面板重新开启 Git Clone 加速");
+                }
             }
         }
     }
@@ -248,40 +274,13 @@ impl EnvManager {
     /// 开关 GitHub & winget 加速（联动 WinINET PAC + winget `wininet`）
     pub async fn set_github_accel(&self, enabled: bool) -> Result<()> {
         if enabled && !is_user_root_ca_installed() {
-            anyhow::bail!(
-                "请先安装受限本地根证书，再开启 GitHub & winget 加速（避免 HTTPS 证书错误）"
-            );
+            anyhow::bail!("请先安装受限本地根证书，再开启 GitHub 下载加速");
         }
         let mut snap = self.snapshot.lock().await;
-        let wg_path = default_winget_settings_path();
-
         if enabled {
-            let pac_url = format!("http://127.0.0.1:{}/pac", self.port);
-            if !snap
-                .entries
-                .iter()
-                .any(|e| e.key == "wininet:AutoConfigURL")
-            {
-                let pac_entry = apply_pac_url(&pac_url)?;
-                snap.entries.push(pac_entry);
-                snap.persist(&default_state_path())?;
-            }
-            if !snap
-                .entries
-                .iter()
-                .any(|e| e.key == "winget:network.downloader")
-            {
-                if let Ok(wg_entry) = apply_winget_wininet(&wg_path) {
-                    snap.entries.push(wg_entry);
-                }
-            }
-            snap.persist(&default_state_path())?;
+            platform::apply_github(&mut snap, self.port)?;
         } else {
-            snap.restore_selected(
-                &default_state_path(),
-                |k| matches!(k, "wininet:AutoConfigURL" | "winget:network.downloader"),
-                restore_entry,
-            )?;
+            snap.restore_selected(&default_state_path(), platform::github_key, restore_entry)?;
         }
         self.update_user_config(|c| c.github_accel = enabled)?;
         self.invalidate_sys_cache().await;
@@ -294,24 +293,15 @@ impl EnvManager {
             anyhow::bail!("请先安装受限本地根证书，再开启 Git Clone 加速（避免 Git TLS 校验失败）");
         }
         let mut snap = self.snapshot.lock().await;
-        let proxy_url = format!("http://127.0.0.1:{}", self.port);
-
         if enabled {
-            if !snap
-                .entries
-                .iter()
-                .any(|e| e.key == "git:http.https://github.com.proxy")
-            {
-                let entry: TakeoverEntry = apply_git_github_proxy(&proxy_url)?;
-                snap.entries.push(entry);
-            }
-            snap.persist(&default_state_path())?;
-        } else {
-            snap.restore_selected(
-                &default_state_path(),
-                |k| k == "git:http.https://github.com.proxy",
-                restore_entry,
+            let ca_path = default_app_data_dir().join("ca/root-ca.crt");
+            platform::apply_git(
+                &mut snap,
+                &format!("http://127.0.0.1:{}", self.port),
+                &ca_path,
             )?;
+        } else {
+            snap.restore_selected(&default_state_path(), platform::git_key, restore_entry)?;
         }
         self.update_user_config(|c| c.git_accel = enabled)?;
         self.invalidate_sys_cache().await;
@@ -335,7 +325,27 @@ impl EnvManager {
         enabled: bool,
         mirror_url: Option<&str>,
     ) -> Result<()> {
+        self.set_ecosystem_accel_inner(eco_id, enabled, mirror_url, false)
+            .await
+    }
+
+    async fn set_ecosystem_accel_inner(
+        &self,
+        eco_id: &str,
+        enabled: bool,
+        mirror_url: Option<&str>,
+        saved_only: bool,
+    ) -> Result<()> {
         let mut snap = self.snapshot.lock().await;
+        // Re-check under the same lock as user toggles/restore-all. A stale
+        // startup probe must never undo a user's freshly disabled preference.
+        if saved_only
+            && !UserConfig::load_or_default(&default_config_path())
+                .enabled_ecosystems
+                .contains(eco_id)
+        {
+            return Ok(());
+        }
 
         let keys_for_eco: &[&str] = match eco_id {
             "npm" => &["npm:registry"],
@@ -354,40 +364,35 @@ impl EnvManager {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("暂无可用镜像地址，请等待测速完成"))?;
 
-            // 若已有旧接管项，先移除避免重复
-            if snap
-                .entries
-                .iter()
-                .any(|e| keys_for_eco.contains(&e.key.as_str()))
-            {
-                return Ok(());
-            }
-
-            match eco_id {
-                "npm" => snap.entries.push(apply_npm_registry(url)?),
-                "pypi" => {
-                    // 同时覆盖 pip（立即生效）与 uv（UV_DEFAULT_INDEX 环境变量，新开终端生效）
-                    if let Ok(pip_entry) = apply_pip_index(url) {
-                        snap.entries.push(pip_entry);
-                        snap.persist(&default_state_path())?;
+            let existing: std::collections::HashSet<_> =
+                snap.entries.iter().map(|e| e.key.clone()).collect();
+            let result: Result<()> = (|| {
+                match eco_id {
+                    "npm" => takeover_tool(&mut snap, "npm:registry", url)?,
+                    "pypi" => {
+                        // 同时覆盖 pip（立即生效）与 uv（UV_DEFAULT_INDEX 环境变量，新开终端生效）
+                        takeover_tool(&mut snap, "pip:global.index-url", url)?;
+                        takeover_env(&mut snap, "UV_DEFAULT_INDEX", url)?;
                     }
-                    snap.entries.push(apply_user_env("UV_DEFAULT_INDEX", url)?);
+                    "go" => takeover_tool(&mut snap, "go:GOPROXY", url)?,
+                    "hf" => takeover_env(&mut snap, "HF_ENDPOINT", url)?,
+                    "rustup" => {
+                        let base = url.trim_end_matches('/');
+                        takeover_env(&mut snap, "RUSTUP_DIST_SERVER", base)?;
+                        takeover_env(&mut snap, "RUSTUP_UPDATE_ROOT", &format!("{base}/rustup"))?;
+                    }
+                    _ => unreachable!(),
                 }
-                "go" => snap.entries.push(apply_goproxy(url)?),
-                "hf" => snap.entries.push(apply_user_env("HF_ENDPOINT", url)?),
-                "rustup" => {
-                    let base = url.trim_end_matches('/');
-                    snap.entries
-                        .push(apply_user_env("RUSTUP_DIST_SERVER", base)?);
-                    snap.persist(&default_state_path())?;
-                    snap.entries.push(apply_user_env(
-                        "RUSTUP_UPDATE_ROOT",
-                        &format!("{base}/rustup"),
-                    )?);
-                }
-                _ => unreachable!(),
+                Ok(())
+            })();
+            if let Err(error) = result {
+                snap.restore_selected(
+                    &default_state_path(),
+                    |key| keys_for_eco.contains(&key) && !existing.contains(key),
+                    restore_entry,
+                )?;
+                return Err(error);
             }
-            snap.persist(&default_state_path())?;
         } else {
             snap.restore_selected(
                 &default_state_path(),
@@ -395,13 +400,15 @@ impl EnvManager {
                 restore_entry,
             )?;
         }
-        self.update_user_config(|c| {
-            if enabled {
-                c.enabled_ecosystems.insert(eco_id.to_string());
-            } else {
-                c.enabled_ecosystems.remove(eco_id);
-            }
-        })?;
+        if !saved_only {
+            self.update_user_config(|c| {
+                if enabled {
+                    c.enabled_ecosystems.insert(eco_id.to_string());
+                } else {
+                    c.enabled_ecosystems.remove(eco_id);
+                }
+            })?;
+        }
         Ok(())
     }
 

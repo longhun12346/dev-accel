@@ -10,8 +10,9 @@ if (-not (Test-Path $ExePath)) {
 }
 
 Write-Host "=== dev-accel Live E2E Acceptance ($ExePath) ===" -ForegroundColor Cyan
-$rtPath = "$env:LOCALAPPDATA\dev-accel\runtime.json"
-$proc = Start-Process -FilePath $ExePath -ArgumentList "serve", "--port", "$Port", "--no-tray" -PassThru
+$dataHome = if ($env:DEV_ACCEL_HOME) { $env:DEV_ACCEL_HOME } else { "$env:LOCALAPPDATA\dev-accel" }
+$rtPath = Join-Path $dataHome "runtime.json"
+$proc = Start-Process -FilePath $ExePath -ArgumentList "serve", "--port", "$Port", "--no-tray" -WindowStyle Hidden -PassThru
 
 try {
   # 1. 秒开启动 (< 1.5s)
@@ -34,7 +35,7 @@ try {
   $st = $null
   for ($i = 0; $i -lt 15; $i++) {
     Start-Sleep -Seconds 1
-    $st = Invoke-RestMethod "http://127.0.0.1:$Port/api/status"
+    $st = Invoke-RestMethod -Headers @{ "X-Dev-Accel-Token" = $token } "http://127.0.0.1:$Port/api/status"
     $dkCap = $st.capabilities | Where-Object { $_.capability -eq "docker-registry" }
     $hasDk = $dkCap.nodes | Where-Object { $_.ok -eq $true }
     if ($hasDk) { break }
@@ -52,7 +53,7 @@ try {
   # 4. /api/verify 验证真实加速链路 + 实时日志落库
   $ver = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/verify" -Headers @{ "X-Dev-Accel-Token" = $token }
   if (-not $ver.ok) { throw "[FAIL] /api/verify failed" }
-  $st2 = Invoke-RestMethod "http://127.0.0.1:$Port/api/status"
+  $st2 = Invoke-RestMethod -Headers @{ "X-Dev-Accel-Token" = $token } "http://127.0.0.1:$Port/api/status"
   $topLog = $st2.traffic | Select-Object -First 1
   Write-Host "[PASS] 4. Live verify: via=$($topLog.via), status=$($topLog.status)" -ForegroundColor Green
 

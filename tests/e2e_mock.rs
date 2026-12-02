@@ -25,6 +25,13 @@ where
     F: Fn(Request<hyper::body::Incoming>) -> Response<Full<Bytes>> + Send + Sync + 'static,
 {
     let (listener, port) = bind_listener().await;
+    (port, spawn_mock_on(listener, handler).await)
+}
+
+async fn spawn_mock_on<F>(listener: TcpListener, handler: F) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(Request<hyper::body::Incoming>) -> Response<Full<Bytes>> + Send + Sync + 'static,
+{
     let handler = Arc::new(handler);
 
     let task = tokio::spawn(async move {
@@ -44,7 +51,7 @@ where
         }
     });
 
-    (port, task)
+    task
 }
 
 async fn wait_health(client: &reqwest::Client, port: u16) {
@@ -200,38 +207,21 @@ async fn e2e_github_failover_cooldown_and_range_streaming() {
 /// E2E 2: Docker Registry v2 完整协议链路（401 -> 换取 Bearer Token -> Blob 302 跳转对象存储时必须剥离 Authorization）
 #[tokio::test]
 async fn e2e_docker_registry_token_and_blob_redirect_strip_auth() {
-    // Mock 对象存储（OSS/S3）：如果携带 Authorization 头则直接返回 403！
-    let (oss_port, oss_task) = spawn_mock_http(move |req| {
-        if req.headers().contains_key(AUTHORIZATION) {
+    // Mock Docker Mirror 上游：无 Token 返回 401，带正确 Token 返回 302 指向 Mock OSS
+    let (reg_listener, reg_port) = bind_listener().await;
+    let reg_task = spawn_mock_on(reg_listener, move |req| {
+        if req.uri().path() == "/token" {
             return Response::builder()
-                .status(StatusCode::FORBIDDEN)
+                .status(200)
                 .body(Full::new(Bytes::from_static(
-                    b"Authorization header forbidden on presigned URL",
+                    br#"{"token":"mock-bearer-tok","expires_in":300}"#,
                 )))
                 .unwrap();
         }
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .body(Full::new(Bytes::from_static(b"docker-layer-blob-bytes")))
-            .unwrap()
-    })
-    .await;
-
-    // Mock Token 认证服务
-    let (auth_port, auth_task) = spawn_mock_http(move |_req| {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from_static(
-                br#"{"token":"mock-bearer-tok","expires_in":300}"#,
-            )))
-            .unwrap()
-    })
-    .await;
-
-    // Mock Docker Mirror 上游：无 Token 返回 401，带正确 Token 返回 302 指向 Mock OSS
-    let (reg_port, reg_task) = spawn_mock_http(move |req| {
+        if req.uri().path().starts_with("/blob/") {
+            assert!(!req.headers().contains_key(AUTHORIZATION));
+            return Response::new(Full::new(Bytes::from_static(b"docker-layer-blob-bytes")));
+        }
         let auth = req
             .headers()
             .get(AUTHORIZATION)
@@ -242,7 +232,7 @@ async fn e2e_docker_registry_token_and_blob_redirect_strip_auth() {
                 .header(
                     WWW_AUTHENTICATE,
                     format!(
-                        "Bearer realm=\"http://127.0.0.1:{auth_port}/token\",service=\"mock-reg\""
+                        "Bearer realm=\"http://127.0.0.1:{reg_port}/token\",service=\"mock-reg\""
                     ),
                 )
                 .body(Full::new(Bytes::new()))
@@ -252,7 +242,7 @@ async fn e2e_docker_registry_token_and_blob_redirect_strip_auth() {
             .status(StatusCode::FOUND)
             .header(
                 LOCATION,
-                format!("http://127.0.0.1:{oss_port}/blob/sha256:123"),
+                format!("http://127.0.0.1:{reg_port}/blob/sha256:123"),
             )
             .body(Full::new(Bytes::new()))
             .unwrap()
@@ -306,8 +296,6 @@ async fn e2e_docker_registry_token_and_blob_redirect_strip_auth() {
 
     gw_task.abort();
     reg_task.abort();
-    auth_task.abort();
-    oss_task.abort();
 }
 
 /// E2E 3: 安全红线验证——携带敏感凭证或 git-receive-pack(push) 绝不发往公共加速站
@@ -835,7 +823,11 @@ async fn e2e_git_clone_routes_to_mirror() {
         .await;
 
     let (listener, gw_port) = bind_listener().await;
-    let server = Arc::new(GatewayServer::new(scheduler, gw_port).unwrap());
+    let server = Arc::new(
+        GatewayServer::new(scheduler, gw_port)
+            .unwrap()
+            .with_public_git_repositories(["octocat/Hello-World".into()]),
+    );
     let gw_task = tokio::spawn({
         let s = Arc::clone(&server);
         async move {

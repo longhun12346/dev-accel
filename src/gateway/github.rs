@@ -22,6 +22,7 @@ pub enum RouteDecision {
 /// 校验是否携带敏感认证头（硬性安全规则：带凭证绝不经过公共加速站）
 pub fn has_sensitive_auth(headers: &HeaderMap) -> bool {
     headers.contains_key(hyper::header::AUTHORIZATION)
+        || headers.contains_key(hyper::header::PROXY_AUTHORIZATION)
         || headers.contains_key(hyper::header::COOKIE)
         || headers.contains_key("x-github-token")
 }
@@ -44,6 +45,16 @@ pub fn decide_github_route(
     path_and_query: &str,
     headers: &HeaderMap,
 ) -> RouteDecision {
+    decide_with_public_repositories(method, host, path_and_query, headers, &Default::default())
+}
+
+pub(crate) fn decide_with_public_repositories(
+    method: &hyper::Method,
+    host: &str,
+    path_and_query: &str,
+    headers: &HeaderMap,
+    public_repositories: &std::collections::HashSet<String>,
+) -> RouteDecision {
     if has_sensitive_auth(headers) {
         return RouteDecision::Direct("sensitive-auth-header");
     }
@@ -56,6 +67,15 @@ pub fn decide_github_route(
     };
     let path = uri.path();
     let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+    let public_git = parts.len() >= 2
+        && public_repositories.contains(
+            &format!(
+                "{}/{}",
+                parts[0],
+                parts[1].strip_suffix(".git").unwrap_or(parts[1])
+            )
+            .to_ascii_lowercase(),
+        );
     let read = *method == hyper::Method::GET || *method == hyper::Method::HEAD;
     if parts.last() == Some(&"git-receive-pack") {
         return RouteDecision::Direct("git-receive-pack-push");
@@ -65,7 +85,11 @@ pub fn decide_github_route(
         && *method == hyper::Method::GET
         && uri.query() == Some("service=git-upload-pack")
     {
-        return RouteDecision::Accelerate(Capability::GitClone);
+        return if public_git {
+            RouteDecision::Accelerate(Capability::GitClone)
+        } else {
+            RouteDecision::Direct("git-not-explicitly-public")
+        };
     }
     // Additional query parameters may contain credentials or signed download URLs.
     if uri.query().is_some() {
@@ -74,7 +98,11 @@ pub fn decide_github_route(
     if host_lower == "github.com" {
         return match parts.as_slice() {
             [_, _, "git-upload-pack"] if *method == hyper::Method::POST => {
-                RouteDecision::Accelerate(Capability::GitClone)
+                if public_git {
+                    RouteDecision::Accelerate(Capability::GitClone)
+                } else {
+                    RouteDecision::Direct("git-not-explicitly-public")
+                }
             }
             [_, _, "releases", "download", _, _, ..] | [_, _, "archive", _, ..] if read => {
                 RouteDecision::Accelerate(Capability::GithubRelease)
@@ -136,7 +164,7 @@ mod tests {
             RouteDecision::Accelerate(Capability::GithubRelease)
         );
 
-        // 公开 Git clone info/refs & POST git-upload-pack -> Accelerate(GitClone)
+        // Git must be explicitly opted into public mirror trust.
         assert_eq!(
             decide_github_route(
                 &Method::GET,
@@ -144,7 +172,7 @@ mod tests {
                 "/octocat/Hello-World.git/info/refs?service=git-upload-pack",
                 &empty
             ),
-            RouteDecision::Accelerate(Capability::GitClone)
+            RouteDecision::Direct("git-not-explicitly-public")
         );
         assert_eq!(
             decide_github_route(
@@ -153,7 +181,7 @@ mod tests {
                 "/octocat/Hello-World.git/git-upload-pack",
                 &empty
             ),
-            RouteDecision::Accelerate(Capability::GitClone)
+            RouteDecision::Direct("git-not-explicitly-public")
         );
 
         // Git push (git-receive-pack) -> 强制直连
@@ -196,6 +224,44 @@ mod tests {
         assert_eq!(
             decide_github_route(&Method::GET, "github.com", "/octocat/Hello-World", &empty),
             RouteDecision::Direct("github-web-or-api")
+        );
+    }
+
+    #[test]
+    fn public_git_opt_in_never_overrides_credentials_or_other_repositories() {
+        let repositories = ["octocat/hello-world".to_owned()].into_iter().collect();
+        let mut headers = HeaderMap::new();
+        let path = "/octocat/Hello-World.git/info/refs?service=git-upload-pack";
+        assert_eq!(
+            decide_with_public_repositories(
+                &Method::GET,
+                "github.com",
+                path,
+                &headers,
+                &repositories
+            ),
+            RouteDecision::Accelerate(Capability::GitClone)
+        );
+        assert_eq!(
+            decide_with_public_repositories(
+                &Method::GET,
+                "github.com",
+                "/org/private.git/info/refs?service=git-upload-pack",
+                &headers,
+                &repositories
+            ),
+            RouteDecision::Direct("git-not-explicitly-public")
+        );
+        headers.insert("proxy-authorization", "Basic secret".parse().unwrap());
+        assert_eq!(
+            decide_with_public_repositories(
+                &Method::GET,
+                "github.com",
+                path,
+                &headers,
+                &repositories
+            ),
+            RouteDecision::Direct("sensitive-auth-header")
         );
     }
 

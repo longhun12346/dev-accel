@@ -61,6 +61,12 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     .mirror-row { display:flex; justify-content:space-between; font-size:12px; margin:4px 0; }
     .empty-log { color:var(--muted); text-align:center; }
     .log-target { max-width:320px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .activity-log { display:grid; gap:6px; max-height:180px; overflow:auto; }
+    .activity-item { display:flex; gap:8px; align-items:baseline; font-size:12px; color:var(--muted); }
+    .activity-item .time { color:#64748b; min-width:58px; }
+    .activity-item.ok { color:#bbf7d0; }
+    .activity-item.bad { color:#fecaca; }
+    .status-line { font-size:12px; color:var(--muted); margin-top:6px; }
   </style>
 </head>
 <body>
@@ -83,9 +89,9 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     <div id="view-overview">
       <div id="banner-guide" class="banner guide hidden">
         <div>
-          <strong>首次使用引导：</strong>安装受限白名单根证书（仅允许签发 5 个 GitHub 域名）并开启推荐加速，退出或异常崩溃时自动还原系统配置。
+          <strong>按需开启：</strong>只选择你当前需要的能力。GitHub 下载和 Git Clone 可分别开启，根证书只用于白名单内 GitHub 域名。
         </div>
-        <button class="btn" onclick="enableRecommended(this)">一键开启推荐加速</button>
+        <button class="btn" onclick="enableRecommended(this)">一键开启常用能力</button>
       </div>
 
       <div id="banner-proxy" class="banner warn hidden">
@@ -95,13 +101,14 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       <div class="grid3">
         <div class="card">
           <div class="card-head">
-            <span class="card-title">GitHub 下载 & winget</span>
+            <span id="github-title" class="card-title">GitHub 下载</span>
             <label class="switch">
               <input id="sw-github" type="checkbox" onchange="toggleGithub(this.checked)" />
               <span class="slider"></span>
             </label>
           </div>
-          <div class="card-desc">联动 WinINET 白名单 PAC 与 winget <code>wininet</code> 下载器，支持大文件流式下载与断点续传。</div>
+          <div id="github-description" class="card-desc">联动 WinINET 白名单 PAC 与 winget <code>wininet</code> 下载器，支持大文件流式下载与断点续传。</div>
+          <div id="status-github" class="status-line">状态：检测中...</div>
           <div class="card-meta" id="meta-github">最优节点: 加载中...</div>
         </div>
 
@@ -113,7 +120,8 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
               <span class="slider"></span>
             </label>
           </div>
-          <div class="card-desc">精准接管 <code>http.https://github.com.proxy</code>；携带凭证的私有仓库与 <code>git push</code> 100% 强制直连。</div>
+          <div class="card-desc">Git 默认直连；只有 config.json 中显式指定的公开仓库才使用社区镜像。镜像可改写 refs，请仅为接受该风险的仓库开启；凭证与 push 始终直连。</div>
+          <div id="status-git" class="status-line">状态：检测中...</div>
           <div class="card-meta" id="meta-git">最优节点: 加载中...</div>
         </div>
 
@@ -129,6 +137,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
           </div>
         </div>
       </div>
+      <div id="verification-result" class="status-line" style="margin:10px 0 16px;">最近验证：尚未执行</div>
 
       <div class="section-title">
         <span>最近请求动态（实时反馈）</span>
@@ -198,8 +207,9 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
             <span class="slider"></span>
           </label>
         </div>
-        <div class="card-desc">开启后随 Windows 开机静默常驻托盘（不弹浏览器），并自动恢复上次勾选的加速项。如需追加自建或新发现的加速源，可编辑下方自定义节点文件。</div>
+        <div class="card-desc">开启后随用户登录静默常驻菜单栏/托盘（不弹浏览器），并自动恢复上次勾选的加速项。如需追加自建或新发现的加速源，可编辑下方自定义节点文件。</div>
         <div style="font-size:12px;color:var(--muted);">自定义节点文件：<code id="diag-mirrors">-</code></div>
+        <div id="platform-hint" class="status-line"></div>
       </div>
 
       <div class="card" style="margin-bottom:16px;">
@@ -208,10 +218,23 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;font-size:12px;color:var(--muted);">
           <div>winget 下载器：<code id="diag-winget">-</code></div>
-          <div>WinINET PAC：<code id="diag-pac">-</code></div>
+          <div>系统 PAC：<code id="diag-pac">-</code></div>
           <div>Git 代理：<code id="diag-git">-</code></div>
           <div>运行日志：<code id="diag-log">-</code></div>
         </div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px;">
+        <div class="card-head">
+          <span class="card-title">配置恢复中心</span>
+          <span id="recovery-badge" class="badge direct">无接管项</span>
+        </div>
+        <div id="recovery-detail" class="card-desc">当前没有待恢复的系统或工具配置。</div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px;">
+        <div class="card-head"><span class="card-title">运行日志</span><span class="badge direct">本次运行</span></div>
+        <div id="activity-log" class="activity-log"><div class="empty-log">暂无操作记录</div></div>
       </div>
 
       <div class="section-title">
@@ -253,6 +276,10 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     let stateData = null;
     let activeCap = 'github-release';
     let logFilter = 'all';
+    let statusLoading = false;
+    const pendingActions = new Set();
+    const pendingDesired = new Map();
+    const activityLog = [];
 
     function setLogFilter(f, btn) {
       logFilter = f;
@@ -265,9 +292,13 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       btn.disabled = true;
       btn.textContent = '验证中...';
       try {
-        await apiPost('/api/verify');
+        await runAction('verify', () => apiPost('/api/verify'));
+        const latest = stateData?.traffic?.[0];
         toast('验证成功！已在下方实时动态中记录本次转发');
-        await loadStatus();
+        if (latest) {
+          document.getElementById('verification-result').textContent =
+            `最近验证：${latest.via} · HTTP ${latest.status} · ${latest.note}`;
+        }
       } catch (e) {
         toast('验证失败: ' + e.message);
       } finally {
@@ -283,6 +314,58 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       setTimeout(() => el.classList.remove('show'), 2600);
     }
 
+    function fmtActivityTime(ts) {
+      return new Date(ts).toTimeString().slice(0, 8);
+    }
+
+    function logActivity(message, kind = '') {
+      activityLog.unshift({ ts: Date.now(), message, kind });
+      activityLog.splice(12);
+      const el = document.getElementById('activity-log');
+      el.replaceChildren(...activityLog.map(item => {
+        const row = document.createElement('div');
+        row.className = 'activity-item ' + item.kind;
+        const time = document.createElement('span');
+        time.className = 'time';
+        time.textContent = fmtActivityTime(item.ts);
+        const text = document.createElement('span');
+        text.textContent = item.message;
+        row.append(time, text);
+        return row;
+      }));
+    }
+
+    function syncPendingControls() {
+      const controls = {
+        github: document.getElementById('sw-github'),
+        git: document.getElementById('sw-git'),
+        autostart: document.getElementById('sw-autostart'),
+        probe: document.getElementById('btnProbe'),
+      };
+      for (const [key, control] of Object.entries(controls)) {
+        if (control) control.disabled = pendingActions.has(key);
+      }
+    }
+
+    async function runAction(key, action) {
+      pendingActions.add(key);
+      syncPendingControls();
+      logActivity(`${key} 操作进行中`);
+      try {
+        const result = await action();
+        logActivity(`${key} 操作完成`, 'ok');
+        return result;
+      } catch (error) {
+        logActivity(`${key} 操作失败：${error.message}`, 'bad');
+        throw error;
+      } finally {
+        pendingActions.delete(key);
+        pendingDesired.delete(key);
+        syncPendingControls();
+        await loadStatus(true);
+      }
+    }
+
     function switchView(name) {
       ['overview', 'nodes', 'ecos', 'logs'].forEach(v => {
         document.getElementById('view-' + v).classList.toggle('hidden', v !== name);
@@ -296,15 +379,14 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     }
 
     async function toggleEco(id, title, enabled) {
+      pendingDesired.set('eco:' + id, enabled);
       try {
-        await apiPost('/api/env/eco', { id, enabled });
+        await runAction('eco:' + id, () => apiPost('/api/env/eco', { id, enabled }));
         const needNewTerm = ['hf', 'rustup', 'pypi', 'cargo'].includes(id);
-        const suffix = (enabled && needNewTerm) ? '（环境变量需新开终端生效）' : '';
+        const suffix = (enabled && needNewTerm) ? '（' + (stateData?.env?.platform?.env_hint || '需新开终端生效') + '）' : '';
         toast((enabled ? '已开启 ' : '已还原 ') + title + ' 镜像加速' + suffix);
-        await loadStatus();
       } catch (e) {
         toast('切换失败: ' + e.message);
-        await loadStatus();
       }
     }
 
@@ -322,8 +404,10 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         card.querySelector('.card-desc').textContent = eco.note;
         const toggle = card.querySelector('input');
         if (eco.supports_toggle) {
-          toggle.checked = !!enabledMap[eco.id];
-          toggle.disabled = !best && !toggle.checked;
+          toggle.checked = pendingDesired.has('eco:' + eco.id)
+            ? pendingDesired.get('eco:' + eco.id)
+            : !!enabledMap[eco.id];
+          toggle.disabled = pendingActions.has('eco:' + eco.id) || (!best && !toggle.checked);
           toggle.addEventListener('change', () => toggleEco(eco.id, eco.title, toggle.checked));
         } else {
           toggle.closest('label').replaceWith(makeBadge('手动粘贴', 'direct'));
@@ -371,11 +455,10 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       return data;
     }
 
-    async function apiAction(path, okMsg) {
+    async function apiAction(path, okMsg, key = path) {
       try {
-        await apiPost(path);
+        await runAction(key, () => apiPost(path));
         toast(okMsg);
-        await loadStatus();
       } catch (e) {
         toast('操作失败: ' + e.message);
       }
@@ -384,9 +467,8 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     async function enableRecommended(btn) {
       btn.disabled = true;
       try {
-        await apiPost('/api/env/recommended');
-        toast('已开启推荐加速（GitHub/winget + Git Clone）');
-        await loadStatus();
+        await runAction('recommended', () => apiPost('/api/env/recommended'));
+        toast('已开启常用能力（GitHub 下载 + Git Clone）');
       } catch (e) {
         toast('开启失败: ' + e.message);
       } finally {
@@ -395,35 +477,32 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     }
 
     async function toggleGithub(enabled) {
+      pendingDesired.set('github', enabled);
       try {
-        await apiPost('/api/env/github', { enabled });
-        toast(enabled ? '已开启 GitHub & winget 加速' : '已关闭 GitHub & winget 加速');
-        await loadStatus();
+        await runAction('github', () => apiPost('/api/env/github', { enabled }));
+        toast(enabled ? '已开启 GitHub 下载加速' : '已关闭 GitHub 下载加速');
       } catch (e) {
         toast('切换失败: ' + e.message);
-        await loadStatus();
       }
     }
 
     async function toggleAutostart(enabled) {
+      pendingDesired.set('autostart', enabled);
       try {
-        await apiPost('/api/env/autostart', { enabled });
-        toast(enabled ? '已开启 Windows 开机静默自启' : '已取消开机自启');
-        await loadStatus();
+        await runAction('autostart', () => apiPost('/api/env/autostart', { enabled }));
+        toast(enabled ? '已开启登录静默自启' : '已取消登录自启');
       } catch (e) {
         toast('设置失败: ' + e.message);
-        await loadStatus();
       }
     }
 
     async function toggleGit(enabled) {
+      pendingDesired.set('git', enabled);
       try {
-        await apiPost('/api/env/git', { enabled });
+        await runAction('git', () => apiPost('/api/env/git', { enabled }));
         toast(enabled ? '已开启 Git Clone 加速' : '已关闭 Git Clone 加速');
-        await loadStatus();
       } catch (e) {
         toast('切换失败: ' + e.message);
-        await loadStatus();
       }
     }
 
@@ -439,9 +518,8 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       btn.disabled = true;
       btn.textContent = '测速中...';
       try {
-        await apiPost('/api/probe');
+        await runAction('probe', () => apiPost('/api/probe'));
         toast('本机全生态重测完成');
-        await loadStatus();
       } catch (e) {
         toast('重测失败: ' + e.message);
       } finally {
@@ -478,15 +556,42 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       const cap = stateData?.capabilities.find(c => c.capability === activeCap);
       const tbody = document.getElementById('node-rows');
       tbody.replaceChildren();
+      if (activeCap !== 'docker-registry') {
+        const direct = cap?.direct;
+        const row = tbody.insertRow();
+        row.insertCell().textContent = '直连';
+        row.insertCell().textContent = '本机网络';
+        let state;
+        let stateKind;
+        if (!direct) {
+          state = '待测速';
+          stateKind = 'direct';
+        } else if (direct.ok) {
+          state = direct.preferred ? '优先' : '可用';
+          stateKind = direct.preferred ? 'ok' : 'direct';
+        } else {
+          state = '不可用';
+          stateKind = 'bad';
+        }
+        row.insertCell().append(makeBadge(state, stateKind));
+        row.insertCell().textContent = direct?.ok ? direct.latency_ms + ' ms' : '-';
+        row.insertCell().textContent = direct?.ok ? fmtSpeed(direct.throughput_bps) : '-';
+        row.insertCell().textContent = '-';
+        const directNote = !direct
+          ? '等待直连探测'
+          : direct.reason || (direct.status_code ? `HTTP ${direct.status_code}` : (direct.preferred ? '直连优先' : '直连可用'));
+        row.insertCell().textContent = directNote;
+      }
       for (const node of cap?.nodes || []) {
         const row = tbody.insertRow();
         row.insertCell().textContent = node.id;
         row.insertCell().textContent = node.group;
-        row.insertCell().append(makeBadge(node.ok ? 'OK' : 'DOWN', node.ok ? 'ok' : 'bad'));
+        const state = node.in_cooldown ? '冷却中' : node.ok ? '可用' : node.reason === 'unprobed' ? '待测速' : '不可用';
+        row.insertCell().append(makeBadge(state, node.ok ? 'ok' : node.in_cooldown ? 'direct' : 'bad'));
         row.insertCell().textContent = node.ok ? node.latency_ms + ' ms' : '-';
         row.insertCell().textContent = node.ok ? fmtSpeed(node.throughput_bps) : '-';
         row.insertCell().textContent = node.score.toFixed(1);
-        row.insertCell().textContent = node.reason || '-';
+        row.insertCell().textContent = node.reason || (node.ok ? '最近探测成功' : '-');
       }
     }
 
@@ -523,10 +628,22 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       renderLogRows(document.getElementById('all-log-rows'), filtered, true);
     }
 
-    async function loadStatus() {
-      const res = await fetch('/api/status');
+    async function loadStatus(force = false) {
+      if (statusLoading && !force) return;
+      statusLoading = true;
+      try {
+      const res = await fetch('/api/status', { headers: { 'X-Dev-Accel-Token': TOKEN } });
       stateData = await res.json();
       const env = stateData.env || {};
+      const platform = env.platform || {};
+      document.getElementById('github-title').textContent = platform.winget ? 'GitHub 下载 & winget' : 'GitHub 下载';
+      document.getElementById('github-description').textContent = platform.os === 'macos'
+        ? '使用系统 PAC 和用户 Keychain。更改网络设置可能出现 macOS 授权提示；私密请求仍由网关直连。'
+        : '使用白名单 PAC 加速公开下载；Windows 同时配置 winget 下载器。';
+      document.getElementById('sw-github').disabled = platform.system_proxy === false || pendingActions.has('github');
+      document.getElementById('sw-autostart').disabled = platform.autostart === false || pendingActions.has('autostart');
+      document.getElementById('diag-winget').parentElement.hidden = platform.winget === false;
+
 
       const directBadge = document.getElementById('direct-badge');
       const direct = (stateData.direct_capabilities || []).join('、');
@@ -535,9 +652,12 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
 
       document.getElementById('banner-guide').classList.toggle('hidden', !!env.ca_installed && (env.github_accel_enabled || env.git_accel_enabled));
       document.getElementById('banner-proxy').classList.toggle('hidden', !env.global_proxy_enabled);
-      document.getElementById('sw-github').checked = !!env.github_accel_enabled;
-      document.getElementById('sw-git').checked = !!env.git_accel_enabled;
-      document.getElementById('sw-autostart').checked = !!env.autostart_enabled;
+      if (!pendingActions.has('github')) document.getElementById('sw-github').checked =
+        pendingDesired.has('github') ? pendingDesired.get('github') : !!env.github_accel_enabled;
+      if (!pendingActions.has('git')) document.getElementById('sw-git').checked =
+        pendingDesired.has('git') ? pendingDesired.get('git') : !!env.git_accel_enabled;
+      if (!pendingActions.has('autostart')) document.getElementById('sw-autostart').checked =
+        pendingDesired.has('autostart') ? pendingDesired.get('autostart') : !!env.autostart_enabled;
 
       const caBadge = document.getElementById('ca-badge');
       caBadge.textContent = env.ca_installed ? '根证书已信任' : '未安装根证书';
@@ -548,6 +668,28 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       document.getElementById('diag-git').textContent = env.git_proxy || '-';
       document.getElementById('diag-log').textContent = env.log_path || '-';
       document.getElementById('diag-mirrors').textContent = env.mirrors_path || '-';
+      document.getElementById('status-github').textContent = `状态：${
+        !env.github_accel_enabled ? '未开启' :
+        !env.ca_installed ? '已配置，等待根证书信任' :
+        platform.system_proxy === false ? '当前平台不支持系统 PAC' : '已配置，可执行验证'
+      }`;
+      document.getElementById('status-git').textContent = `状态：${
+        !env.git_accel_enabled ? '未开启' :
+        !env.ca_installed ? '已配置，等待根证书信任' :
+        env.git_proxy && env.git_proxy !== '未设置' ? '已配置，可执行公开仓库验证' : '已开启，等待配置读取'
+      }`;
+      const hint = [];
+      if (platform.os === 'linux' && !platform.ca_install) hint.push('未检测到 p11-kit trust');
+      if (platform.os === 'linux' && !platform.system_proxy) hint.push('当前桌面没有 GNOME PAC 接口，可手动使用 /pac');
+      if (platform.os === 'macos' && !platform.ca_install) hint.push('请在已登录桌面会话中授权证书安装');
+      if (platform.env_hint) hint.push(platform.env_hint);
+      document.getElementById('platform-hint').textContent = hint.join('；');
+      const takeoverKeys = env.takeover_keys || [];
+      document.getElementById('recovery-badge').textContent = takeoverKeys.length ? `${takeoverKeys.length} 项接管` : '无接管项';
+      document.getElementById('recovery-badge').className = 'badge ' + (takeoverKeys.length ? 'ok' : 'direct');
+      document.getElementById('recovery-detail').textContent = takeoverKeys.length
+        ? `退出或异常恢复时将处理：${takeoverKeys.join('、')}`
+        : '当前没有待恢复的系统或工具配置。';
 
       document.getElementById('meta-github').textContent = bestText('github-release');
       document.getElementById('meta-git').textContent = bestText('git-clone');
@@ -556,6 +698,12 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       renderNodes();
       renderEcos();
       renderLogs();
+      syncPendingControls();
+      } catch (error) {
+        logActivity('状态刷新失败：' + error.message, 'bad');
+      } finally {
+        statusLoading = false;
+      }
     }
 
     loadStatus();

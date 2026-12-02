@@ -1,8 +1,10 @@
 use crate::env::git::get_global_git_config;
+use crate::env::platform::{
+    self, global_proxy_enabled as is_global_proxy_enabled,
+    is_ca_installed as is_user_root_ca_installed, proxy_url as get_pac_url,
+};
 use crate::env::state::EnvStateSnapshot;
 use crate::env::watchdog::default_state_path;
-use crate::env::winget::{default_winget_settings_path, get_winget_downloader};
-use crate::env::wininet::{get_pac_url, is_global_proxy_enabled, is_user_root_ca_installed};
 use crate::logging::default_log_path;
 use anyhow::Result;
 use std::process::Command;
@@ -17,7 +19,7 @@ pub fn run_doctor() -> Result<()> {
             let ver = String::from_utf8_lossy(&o.stdout).trim().to_string();
             println!("[OK]   Git 已安装: {ver}");
             let ssl_backend = get_global_git_config("http.sslbackend")?
-                .unwrap_or_else(|| "system-default (schannel on Windows)".into());
+                .unwrap_or_else(|| "Git 默认 TLS 后端".into());
             let gh_proxy = get_global_git_config("http.https://github.com.proxy")?
                 .unwrap_or_else(|| "<未设置>".into());
             println!("       - http.sslbackend:              {ssl_backend}");
@@ -36,20 +38,19 @@ pub fn run_doctor() -> Result<()> {
     }
 
     // 3. winget / WinINET / 根证书检查
-    let wg_path = default_winget_settings_path();
-    let wg_dl = get_winget_downloader(&wg_path)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "<默认/未配置>".into());
-    println!("[INFO] winget network.downloader: {wg_dl}");
+    println!("[INFO] 平台: {}", platform::capabilities().os);
+    if platform::capabilities().winget {
+        println!("[INFO] winget downloader: {}", platform::winget_status());
+    }
+    println!("[INFO] {}", platform::capabilities().env_hint);
 
     let pac = get_pac_url()
         .ok()
         .flatten()
         .unwrap_or_else(|| "<未设置>".into());
-    println!("[INFO] WinINET AutoConfigURL:     {pac}");
+    println!("[INFO] 系统 PAC:     {pac}");
     if is_global_proxy_enabled() {
-        println!("[WARN] 检测到系统已开启全局代理（ProxyEnable=1），请注意与 PAC 冲突");
+        println!("[WARN] 检测到系统已开启其他代理，请注意与 PAC 冲突");
     }
     println!(
         "[INFO] 受限本地根证书信任状态:    {}",

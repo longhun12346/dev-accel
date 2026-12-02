@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::Mutex;
+
+static ATOMIC_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 单项外部配置接管快照：
 /// 仅当还原时当前系统值仍等于 `applied_value` 才执行回滚，绝不覆盖用户在运行期间手工做出的新修改。
@@ -28,6 +31,30 @@ pub struct EnvStateSnapshot {
 }
 
 impl EnvStateSnapshot {
+    /// Write-ahead journal + compensating rollback. Never mutate external state
+    /// if the durable original cannot be recorded.
+    pub(crate) fn takeover(
+        &mut self,
+        path: &Path,
+        entry: TakeoverEntry,
+        apply: impl FnOnce() -> anyhow::Result<()>,
+        restore: impl FnMut(&TakeoverEntry) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        if self.entries.iter().any(|e| e.key == entry.key) {
+            return Ok(());
+        }
+        let key = entry.key.clone();
+        self.entries.push(entry);
+        if let Err(error) = self.persist(path) {
+            self.entries.pop();
+            return Err(error);
+        }
+        if let Err(error) = apply() {
+            self.restore_selected(path, |id| id == key, restore)?;
+            return Err(error);
+        }
+        Ok(())
+    }
     pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
         atomic_write(path, &serde_json::to_vec_pretty(self)?)
     }
@@ -82,28 +109,94 @@ impl EnvStateSnapshot {
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let _guard = ATOMIC_WRITE_LOCK
+        .lock()
+        .expect("atomic write mutex poisoned");
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     use std::io::Write;
-    let tmp = path.with_extension(format!("{:016x}.tmp", rand::random::<u64>()));
-    let mut file = std::fs::File::create_new(&tmp)?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-    })();
-    if let Err(err) = result {
-        let _ = std::fs::remove_file(tmp);
-        return Err(err.into());
+    // Same filesystem for atomic replacement. On Unix the temporary inode
+    // starts private (0600), including when it holds a key or dashboard token.
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let temp = file.into_temp_path();
+        let mut source: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let moved = unsafe {
+            MoveFileExW(
+                source.as_mut_ptr(),
+                target.as_mut_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        anyhow::ensure!(moved != 0, "failed to replace {}", path.display());
+        std::mem::forget(temp);
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        file.persist(path)?;
+        // Persist the rename as well as the contents before external mutation.
+        std::fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_precedes_write_and_compensates_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut snapshot = EnvStateSnapshot::default();
+        let entry = TakeoverEntry {
+            key: "test".into(),
+            original_value: Some("old".into()),
+            applied_value: "new".into(),
+        };
+        let restored = std::cell::Cell::new(false);
+        assert!(snapshot
+            .takeover(
+                &path,
+                entry.clone(),
+                || {
+                    assert_eq!(
+                        EnvStateSnapshot::load_from(&path)?.unwrap().entries,
+                        vec![entry.clone()]
+                    );
+                    anyhow::bail!("partial write failed")
+                },
+                |_| {
+                    restored.set(true);
+                    Ok(true)
+                }
+            )
+            .is_err());
+        assert!(restored.get());
+        assert!(snapshot.entries.is_empty());
+        assert!(!path.exists());
+        let bad = dir.path().join("file");
+        std::fs::write(&bad, "").unwrap();
+        assert!(snapshot
+            .takeover(
+                &bad.join("state.json"),
+                entry,
+                || panic!("must not write"),
+                |_| Ok(true)
+            )
+            .is_err());
+        assert!(snapshot.entries.is_empty());
+    }
 
     #[test]
     fn partial_restore_survives_restart_and_retries_only_pending_entries() {

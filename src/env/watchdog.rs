@@ -1,13 +1,10 @@
-use crate::env::git::restore_git_github_proxy;
+use crate::env::git::{restore_git_config, restore_git_github_proxy, GIT_GITHUB_CA_KEY};
+use crate::env::platform;
 use crate::env::runtime::{
     default_app_data_dir, default_runtime_path, silent_command, RuntimeInfo,
 };
 use crate::env::state::{EnvStateSnapshot, TakeoverEntry};
-use crate::env::user_env::{
-    restore_goproxy, restore_npm_registry, restore_pip_index, restore_user_env,
-};
-use crate::env::winget::{default_winget_settings_path, restore_winget_downloader};
-use crate::env::wininet::restore_pac_url;
+use crate::env::user_env::{restore_goproxy, restore_npm_registry, restore_pip_index};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -66,7 +63,7 @@ pub fn run_watchdog_loop(target_pid: u32, state_path: &Path) -> Result<()> {
                 target_pid,
                 "main process exited unexpectedly, restoring env snapshot"
             );
-            restore_snapshot(&mut snapshot, state_path)?;
+            restore_unattended(&mut snapshot, state_path)?;
         }
     }
     let runtime_path = default_runtime_path();
@@ -103,18 +100,28 @@ fn wait_for_process_exit(pid: u32) {
 pub fn restore_snapshot(snapshot: &mut EnvStateSnapshot, path: &Path) -> Result<()> {
     snapshot.restore_selected(path, |_| true, restore_entry)
 }
+pub fn restore_unattended(snapshot: &mut EnvStateSnapshot, path: &Path) -> Result<()> {
+    snapshot.restore_selected(
+        path,
+        |_| true,
+        |entry| platform::restore_unattended(entry).unwrap_or_else(|| restore_tool_entry(entry)),
+    )
+}
 
 pub(crate) fn restore_entry(entry: &TakeoverEntry) -> Result<bool> {
+    if let Some(result) = platform::restore(entry) {
+        return result;
+    }
+    restore_tool_entry(entry)
+}
+fn restore_tool_entry(entry: &TakeoverEntry) -> Result<bool> {
     match entry.key.as_str() {
         "git:http.https://github.com.proxy" => restore_git_github_proxy(entry),
-        "wininet:AutoConfigURL" => restore_pac_url(entry),
-        "winget:network.downloader" => {
-            restore_winget_downloader(&default_winget_settings_path(), entry)
-        }
+        "git:http.https://github.com.sslCAInfo" => restore_git_config(entry, GIT_GITHUB_CA_KEY),
         "npm:registry" => restore_npm_registry(entry),
         "pip:global.index-url" => restore_pip_index(entry),
         "go:GOPROXY" => restore_goproxy(entry),
-        k if k.starts_with("env:") => restore_user_env(entry),
+        k if k.starts_with("env:") => platform::restore_user_env(entry),
         k => anyhow::bail!("unknown takeover key {k}"),
     }
 }
@@ -134,7 +141,19 @@ pub fn is_process_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn is_process_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // kill(pid, 0) checks existence without sending a signal; EPERM also means alive.
+    unsafe {
+        libc::kill(pid as i32, 0) == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
 }

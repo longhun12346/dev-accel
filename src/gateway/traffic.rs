@@ -5,6 +5,17 @@ use tokio::sync::RwLock;
 
 const MAX_RECORDS: usize = 60;
 
+pub(crate) fn redact_target(target: &str) -> String {
+    if let Ok(mut url) = reqwest::Url::parse(target) {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_query(None);
+        url.set_fragment(None);
+        return url.to_string();
+    }
+    target.split(['?', '#']).next().unwrap_or("").to_owned()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TrafficRecord {
     pub ts_secs: u64,
@@ -50,7 +61,7 @@ impl TrafficLog {
         let rec = TrafficRecord {
             ts_secs,
             method: method.to_string(),
-            target: target.into(),
+            target: redact_target(&target.into()),
             via: via.into(),
             accelerated,
             status,
@@ -72,6 +83,15 @@ impl TrafficLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logs_never_contain_query_or_userinfo() {
+        assert_eq!(
+            redact_target("https://user:password@github.com/a?token=secret#fragment"),
+            "https://github.com/a"
+        );
+        assert_eq!(redact_target("/v2/a?token=secret"), "/v2/a");
+    }
 
     #[tokio::test]
     async fn test_traffic_log_ring_buffer_order_and_cap() {

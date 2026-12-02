@@ -59,10 +59,19 @@ async fn test_gateway_http_endpoints_and_csrf_token_guard() {
     assert_eq!(ui.status(), 200);
     let html = ui.text().await.unwrap();
     assert!(html.contains("dev-accel 控制台"));
+    assert!(html.contains("本机网络"));
 
     // 4. /api/status 返回结构化 JSON
+    let no_status_token = client
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_status_token.status(), 403);
+
     let st = client
         .get(format!("{base}/api/status"))
+        .header("X-Dev-Accel-Token", &valid_token)
         .send()
         .await
         .unwrap();
@@ -241,6 +250,7 @@ async fn test_status_api_response_contract() {
 
     let st: serde_json::Value = client
         .get(format!("{base}/api/status"))
+        .header("X-Dev-Accel-Token", server.api_token())
         .send()
         .await
         .unwrap()
@@ -277,6 +287,14 @@ async fn test_status_api_response_contract() {
         );
     }
 
+    let platform = &st["env"]["platform"];
+    assert_eq!(platform["os"], std::env::consts::OS);
+    assert_eq!(platform["winget"], cfg!(windows));
+    assert_eq!(
+        platform["system_proxy"],
+        cfg!(any(windows, target_os = "macos"))
+    );
+
     // 四大能力必须齐全
     let caps: Vec<String> = st["capabilities"]
         .as_array()
@@ -298,6 +316,10 @@ async fn test_status_api_response_contract() {
 
     // 每个节点必须带 throughput_bps 字段（用于展示下载速度）
     for cap in st["capabilities"].as_array().unwrap() {
+        assert!(
+            cap.get("direct").is_some(),
+            "capability missing direct probe field"
+        );
         for node in cap["nodes"].as_array().unwrap() {
             assert!(
                 node.get("throughput_bps").is_some(),

@@ -123,7 +123,18 @@ pub fn spawn_tray_thread(
     });
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn spawn_tray_thread(
+    ui_url: String,
+    port: u16,
+    scheduler: Arc<Scheduler>,
+    env_mgr: Arc<EnvManager>,
+    rt_handle: tokio::runtime::Handle,
+) {
+    super::linux::spawn(ui_url, port, scheduler, env_mgr, rt_handle);
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn spawn_tray_thread(
     _ui_url: String,
     _port: u16,
@@ -131,4 +142,15 @@ pub fn spawn_tray_thread(
     _env_mgr: Arc<EnvManager>,
     _rt_handle: tokio::runtime::Handle,
 ) {
+}
+
+#[cfg(target_os = "macos")]
+pub fn spawn_tray_thread(
+    ui_url: String,
+    _port: u16,
+    scheduler: Arc<Scheduler>,
+    env_mgr: Arc<EnvManager>,
+    rt_handle: tokio::runtime::Handle,
+) {
+    super::macos::ready(ui_url, scheduler, env_mgr, rt_handle);
 }
