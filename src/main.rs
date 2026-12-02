@@ -61,6 +61,8 @@ enum Commands {
     },
     /// 运行本机环境体检（检查 Git / Docker / 遗留接管状态）
     Doctor,
+    /// 打开正在运行的认证控制台，不将控制台 Token 输出到终端或日志
+    Open,
     /// 按本地 state.json 安全还原遗留的系统/工具接管配置
     Restore,
     /// 独立看门狗子进程（内部使用，主进程异常退出时自动还原系统接管配置）
@@ -112,6 +114,17 @@ async fn run_cli(cli: Cli) -> Result<()> {
             silent,
         }) => run_serve(port, no_tray, silent).await?,
         Some(Commands::Doctor) => run_doctor()?,
+        Some(Commands::Open) => {
+            let info = RuntimeInfo::load_from(&default_runtime_path())?
+                .ok_or_else(|| anyhow::anyhow!("网关尚未运行，请先启动 dev-accel serve"))?;
+            anyhow::ensure!(
+                is_process_alive(info.pid),
+                "网关已停止，请先启动 dev-accel serve"
+            );
+            open::that_detached(&info.ui_url)
+                .map_err(|_| anyhow::anyhow!("无法打开系统默认浏览器，请检查桌面会话"))?;
+            println!("已请求打开本地控制台");
+        }
         Some(Commands::Restore) => {
             let path = default_state_path();
             let _recovery_lock = lock_recovery(&path)?;
@@ -146,10 +159,7 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
     let runtime_path = default_runtime_path();
     if let Ok(Some(rt)) = RuntimeInfo::load_from(&runtime_path) {
         if rt.pid != std::process::id() && is_process_alive(rt.pid) {
-            println!(
-                "dev-accel 已在运行 (pid={})，正在打开控制台: {}",
-                rt.pid, rt.ui_url
-            );
+            println!("dev-accel 已在运行 (pid={})，正在打开控制台", rt.pid);
             open_in_browser(&rt.ui_url);
             return Ok(());
         }
@@ -238,7 +248,10 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
     }
 
     println!("\ndev-accel 本地网关已启动: http://127.0.0.1:{port}");
-    println!("  - Web 管理面板:   {ui_url}");
+    // stdout/stderr may be captured by a service manager or shell redirection.
+    // Keep the authenticated URL only in the private runtime file and browser.
+    println!("  - Web 管理面板:   http://127.0.0.1:{port}/ui");
+    println!("  - 打开认证控制台: dev-accel open（Token 不输出到终端或日志）");
     println!("  - PAC 脚本:       http://127.0.0.1:{port}/pac");
     println!("  - Docker 网关:    http://127.0.0.1:{port}/v2/");
     println!("  - GitHub 转发:    http://127.0.0.1:{port}/gh/https://github.com/...");

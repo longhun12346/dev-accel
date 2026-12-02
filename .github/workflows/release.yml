@@ -73,7 +73,13 @@ jobs:
     environment: release
     permissions:
       contents: write
+      security-events: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Require a clean CodeQL analysis of the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/check-codeql-alerts.sh "$GITHUB_REPOSITORY" refs/heads/main "$GITHUB_SHA"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
