@@ -53,6 +53,7 @@ cargo run -- probe --cap docker
 # 2. 启动本地统一智能加速网关（默认监听 127.0.0.1:18080）
 cargo run -- serve
 cargo run -- serve --port 18080 --no-tray
+cargo run -- open
 
 # 3. 本机环境体检（检查 Git / Docker / 遗留接管状态）
 cargo run -- doctor
@@ -96,6 +97,8 @@ cargo run -- restore
 - `GET /health`、`GET /api/status`、`POST /api/probe`（需 `X-Dev-Accel-Token`）
 
 管理 API 的请求体上限为 64 KiB。公开 Git 请求在 16 MiB 以内可以缓冲并切换镜像，更大或长度未知的请求体会流式直连原站。带额外查询参数的 GitHub 下载也走直连，以保护签名链接。
+
+启动输出不包含控制台 Token，避免服务管理器或重定向输出将凭据写入日志。默认桌面启动会直接打开认证控制台；使用 `--no-tray` 或 `--silent` 时，可运行 `dev-accel open` 打开。认证 URL 保存在当前用户应用数据目录的 `runtime.json`，不要分享该文件或其中的 Token。
 
 ## 文档
 
