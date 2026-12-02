@@ -140,7 +140,7 @@ pub async fn fetch_remote_mirrors(
         }
     }
 
-    anyhow::bail!("无法拉取远程候选池清单: {remote_url}")
+    anyhow::bail!("无法拉取远程候选池清单，请检查地址和网络连接")
 }
 
 /// 检测是否已开启 Windows 开机自启（使用 `winreg` 原生 API）

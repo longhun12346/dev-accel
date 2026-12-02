@@ -118,7 +118,7 @@ impl Prober {
                         Capability::GithubRelease,
                         t0,
                         Some(code),
-                        format!("body-err: {e}"),
+                        format!("body-err: {}", e.without_url()),
                     ),
                 }
             }
@@ -177,7 +177,7 @@ impl Prober {
                         Capability::GithubRaw,
                         t0,
                         Some(code),
-                        format!("body-err: {e}"),
+                        format!("body-err: {}", e.without_url()),
                     ),
                 }
             }
@@ -230,7 +230,7 @@ impl Prober {
                         Capability::GitClone,
                         t0,
                         Some(code),
-                        format!("body-err: {e}"),
+                        format!("body-err: {}", e.without_url()),
                     ),
                 }
             }

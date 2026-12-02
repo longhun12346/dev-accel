@@ -66,6 +66,7 @@ cargo run -- restore
 - Git Clone 默认直连，包括私有仓库的首次未认证请求。要允许社区镜像处理特定公开仓库，在应用数据目录的 `config.json` 中添加 `"public_git_repositories": ["owner/repo"]`，然后重启网关。启用 Git 代理开关本身不会扩大此列表；凭证、查询参数和 push 的直连规则优先。
 - 社区镜像可改写 refs 和下载内容，Git 对象哈希并不证明 refs 属于 GitHub 的预期版本。只为接受此风险的公开仓库显式启用；重要发布请校验签名与上游校验和。
 - Docker 的上游、鉴权及重定向 URL 要求 HTTPS 和公共网络地址，DNS 解析后再次检查连接地址。显式配置的数字 loopback Registry 只可访问自身同一 origin，不能转向其他本机端口。
+- 为避免环境代理绕过上述地址检查，Registry 请求不继承 `HTTP_PROXY` / `HTTPS_PROXY` 或系统代理。仅允许通过企业代理出网的环境可能没有可用 Registry 节点，需按控制台结果判断，不会自动绕过安全限制。
 - 操作日志和流量日志不记录 URL 查询参数或 userinfo；文件日志最多保留 7 份。
 - npm、pip、Go 与系统接管先持久化恢复记录，再写外部配置。生态偏好在首次测速完成后恢复；pip/uv 任一步失败均返回错误并回滚本次新增接管项。
 
