@@ -46,19 +46,34 @@ pub fn apply_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
         .iter()
         .any(|e| e.key == "wininet:AutoConfigURL")
     {
-        snapshot.entries.push(wininet::apply_pac_url(&format!(
-            "http://127.0.0.1:{port}/pac"
-        ))?);
-        snapshot.persist(&default_state_path())?;
+        let pac = format!("http://127.0.0.1:{port}/pac");
+        snapshot.takeover(
+            &default_state_path(),
+            TakeoverEntry {
+                key: "wininet:AutoConfigURL".into(),
+                original_value: wininet::get_pac_url()?,
+                applied_value: pac.clone(),
+            },
+            || wininet::apply_pac_url(&pac).map(|_| ()),
+            wininet::restore_pac_url,
+        )?;
     }
     if !snapshot
         .entries
         .iter()
         .any(|e| e.key == "winget:network.downloader")
     {
-        if let Ok(entry) = winget::apply_winget_wininet(&winget::default_winget_settings_path()) {
-            snapshot.entries.push(entry);
-        }
+        let path = winget::default_winget_settings_path();
+        snapshot.takeover(
+            &default_state_path(),
+            TakeoverEntry {
+                key: "winget:network.downloader".into(),
+                original_value: winget::get_winget_downloader(&path)?,
+                applied_value: "wininet".into(),
+            },
+            || winget::apply_winget_wininet(&path).map(|_| ()),
+            |entry| winget::restore_winget_downloader(&path, entry),
+        )?;
     }
     snapshot.persist(&default_state_path())
 }

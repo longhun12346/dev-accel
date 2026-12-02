@@ -4,7 +4,7 @@ use crate::env::ca::LocalCaBundle;
 use crate::env::manager::EnvManager;
 use crate::env::runtime::default_app_data_dir;
 use crate::gateway::docker::DockerGateway;
-use crate::gateway::github::{decide_github_route, RouteDecision};
+use crate::gateway::github::{decide_with_public_repositories, RouteDecision};
 use crate::gateway::pac::generate_pac_script;
 use crate::gateway::tls::TlsCertCache;
 use crate::gateway::traffic::TrafficLog;
@@ -62,6 +62,7 @@ pub struct GatewayServer {
     tls_cache: Arc<TlsCertCache>,
     listen_port: u16,
     api_token: String,
+    public_git_repositories: std::collections::HashSet<String>,
 }
 
 impl GatewayServer {
@@ -90,6 +91,13 @@ impl GatewayServer {
             tls_cache,
             listen_port,
             api_token,
+            public_git_repositories: crate::env::config::UserConfig::load_or_default(
+                &crate::env::config::default_config_path(),
+            )
+            .public_git_repositories
+            .into_iter()
+            .map(|r| r.to_ascii_lowercase())
+            .collect(),
         })
     }
 
@@ -99,6 +107,28 @@ impl GatewayServer {
 
     pub fn api_token(&self) -> &str {
         &self.api_token
+    }
+
+    /// Explicit trusted configuration, never accepted from request headers.
+    pub fn with_public_git_repositories(
+        mut self,
+        repositories: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.public_git_repositories = repositories
+            .into_iter()
+            .map(|r| r.to_ascii_lowercase())
+            .collect();
+        self
+    }
+
+    fn route(
+        &self,
+        method: &Method,
+        host: &str,
+        path: &str,
+        headers: &hyper::HeaderMap,
+    ) -> RouteDecision {
+        decide_with_public_repositories(method, host, path, headers, &self.public_git_repositories)
     }
 
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
@@ -510,7 +540,7 @@ impl GatewayServer {
         body: hyper::body::Incoming,
     ) -> Response<GatewayBody> {
         const REPLAY_LIMIT: usize = 16 * 1024 * 1024;
-        let direct_reason = match decide_github_route(method, host, path, headers) {
+        let direct_reason = match self.route(method, host, path, headers) {
             RouteDecision::Direct(reason) => Some(reason),
             _ if body
                 .size_hint()
@@ -560,9 +590,9 @@ impl GatewayServer {
         headers: &hyper::HeaderMap,
         body_bytes: Bytes,
     ) -> Response<GatewayBody> {
-        match decide_github_route(method, host, path_and_query, headers) {
+        match self.route(method, host, path_and_query, headers) {
             RouteDecision::Direct(reason) => {
-                info!(%target_url, reason, "github request forced direct");
+                info!(target = %crate::gateway::traffic::redact_target(target_url), reason, "github request forced direct");
                 let resp = self
                     .forward_raw(method, target_url, headers, body_bytes)
                     .await;
@@ -613,6 +643,16 @@ impl GatewayServer {
                         .try_forward(method, &mirror_url, headers, body_bytes.clone())
                         .await
                     {
+                        Ok(resp) if resp.status().is_client_error() => {
+                            self.scheduler
+                                .report_failure(
+                                    &ranked.node.id,
+                                    cap,
+                                    Some(resp.status().as_u16()),
+                                    format!("mirror-http-{}", resp.status().as_u16()),
+                                )
+                                .await;
+                        }
                         Ok(resp) => {
                             self.traffic
                                 .push(
@@ -647,7 +687,7 @@ impl GatewayServer {
                         .await;
                     return Self::direct_error(reason);
                 }
-                warn!(%target_url, "all mirrors failed, falling back to direct");
+                warn!(target = %crate::gateway::traffic::redact_target(target_url), "all mirrors failed, falling back to direct");
                 let resp = self
                     .forward_raw(method, target_url, headers, body_bytes)
                     .await;
@@ -721,24 +761,16 @@ impl GatewayServer {
             reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
         let mut builder = self.http_client.request(req_method, url);
 
-        for (k, v) in req_headers {
-            let name = k.as_str().to_ascii_lowercase();
-            if matches!(
-                name.as_str(),
-                "host" | "connection" | "content-length" | "transfer-encoding"
-            ) {
-                continue;
-            }
-            if let Ok(val) = v.to_str() {
-                builder = builder.header(k.as_str(), val);
-            }
+        let clean_headers = crate::gateway::headers::end_to_end(req_headers);
+        for (k, v) in &clean_headers {
+            builder = builder.header(k, v);
         }
         builder = builder.body(body);
 
         let resp = builder
             .send()
             .await
-            .map_err(|e| (None, format!("send-err: {e}")))?;
+            .map_err(|e| (None, format!("send-err: {}", e.without_url())))?;
 
         let status = resp.status();
         if status.as_u16() == 429 || status.is_server_error() {
@@ -850,6 +882,79 @@ async fn tunnel_passthrough(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn mirror_4xx_retries_and_strips_connection_extensions() {
+        use crate::core::{
+            model::{MirrorNode, ProbeOutcome},
+            probe::Prober,
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let fixture = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(|request: Request<hyper::body::Incoming>| async move {
+                                assert!(!request.headers().contains_key("x-hop-secret"));
+                                let status = if request.uri().path().starts_with("/bad/") {
+                                    StatusCode::NOT_FOUND
+                                } else {
+                                    StatusCode::OK
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(full_body(Bytes::new()))
+                                        .unwrap(),
+                                )
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        let cap = Capability::GithubRaw;
+        let scheduler = Arc::new(Scheduler::new(
+            vec![
+                MirrorNode::new("bad", format!("{base}/bad"), "a", [cap]),
+                MirrorNode::new("good", format!("{base}/good"), "b", [cap]),
+            ],
+            Prober::new(Duration::from_secs(1)).unwrap(),
+        ));
+        for (id, ms) in [("bad", 50), ("good", 100)] {
+            scheduler
+                .apply_probe_outcome(&ProbeOutcome {
+                    node_id: id.into(),
+                    capability: cap,
+                    ok: true,
+                    latency_ms: ms,
+                    throughput_bps: None,
+                    status_code: Some(200),
+                    reason: None,
+                })
+                .await;
+        }
+        let gateway = GatewayServer::new(scheduler.clone(), 0).unwrap();
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("connection", "x-hop-secret".parse().unwrap());
+        headers.insert("x-hop-secret", "secret".parse().unwrap());
+        let response = gateway
+            .route_and_forward_github(
+                &Method::GET,
+                "raw.githubusercontent.com",
+                "/a",
+                "https://raw.githubusercontent.com/a",
+                &headers,
+                Bytes::new(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(scheduler.select_candidates(cap, 2).await[0].node.id, "good");
+        fixture.abort();
+    }
 
     #[tokio::test]
     async fn preferred_direct_failure_retries_only_public_requests_on_mirror() {
@@ -979,7 +1084,9 @@ mod tests {
             vec![],
             crate::core::probe::Prober::new(Duration::from_secs(1)).unwrap(),
         );
-        let mut server = GatewayServer::new(Arc::new(scheduler), 0).unwrap();
+        let mut server = GatewayServer::new(Arc::new(scheduler), 0)
+            .unwrap()
+            .with_public_git_repositories(["o/r".into()]);
         let client = Client::builder().no_proxy().build().unwrap();
         server.http_client = client.clone();
         let proxy = tokio::spawn(async move {

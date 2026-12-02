@@ -10,6 +10,7 @@ use crate::env::{
     watchdog::default_state_path,
 };
 use anyhow::{ensure, Context};
+use rustls::pki_types::{pem::PemObject, CertificateDer};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -72,11 +73,8 @@ fn trust_path() -> Result<PathBuf> {
 }
 
 fn root_der(path: &Path) -> Result<Vec<u8>> {
-    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
-    let certificate = rustls_pemfile::certs(&mut reader)
-        .next()
-        .transpose()?
-        .context("missing root CA")?;
+    let reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let certificate = CertificateDer::from_pem_reader(reader)?;
     Ok(certificate.to_vec())
 }
 
@@ -100,8 +98,8 @@ pub fn is_ca_installed() -> bool {
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| {
-            let mut reader = std::io::BufReader::new(output.stdout.as_slice());
-            let certs = rustls_pemfile::certs(&mut reader)
+            let reader = std::io::BufReader::new(output.stdout.as_slice());
+            let certs = CertificateDer::pem_reader_iter(reader)
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .ok()?;
             Some(

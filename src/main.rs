@@ -193,8 +193,12 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
 
     // 5. 后台异步执行首轮全生态测速 + 可选远程清单自举刷新 + 每 20 分钟低频定时重测
     let bg_scheduler = Arc::clone(&scheduler);
+    let bg_env_manager = server.env_manager();
     tokio::spawn(async move {
         bg_scheduler.probe_all(8).await;
+        bg_env_manager
+            .apply_saved_ecosystems(&bg_scheduler.ecosystem_snapshot().await)
+            .await;
 
         // 若用户配置了远程 mirrors.json 清单地址，通过自身可用加速源尝试自举拉取并热更新
         let cfg = UserConfig::load_or_default(&default_config_path());
@@ -272,6 +276,13 @@ async fn shutdown_signal() {
             tokio::select! {
                 _ = terminate => {},
                 _ = dev_accel::ui::macos::shutdown_requested() => {},
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let terminate = async {
+            tokio::select! {
+                _ = terminate => {},
+                _ = dev_accel::ui::linux::shutdown_requested() => {},
             }
         };
         tokio::select! {

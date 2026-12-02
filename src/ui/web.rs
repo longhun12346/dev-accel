@@ -120,7 +120,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
               <span class="slider"></span>
             </label>
           </div>
-          <div class="card-desc">精准接管 <code>http.https://github.com.proxy</code>；携带凭证的私有仓库与 <code>git push</code> 100% 强制直连。</div>
+          <div class="card-desc">Git 默认直连；只有 config.json 中显式指定的公开仓库才使用社区镜像。镜像可改写 refs，请仅为接受该风险的仓库开启；凭证与 push 始终直连。</div>
           <div id="status-git" class="status-line">状态：检测中...</div>
           <div class="card-meta" id="meta-git">最优节点: 加载中...</div>
         </div>

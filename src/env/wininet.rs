@@ -10,12 +10,10 @@ const WININET_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Interne
 const AUTO_CONFIG_VALUE: &str = "AutoConfigURL";
 #[cfg(windows)]
 fn root_thumbprint(path: &Path) -> Result<String> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
     use std::io::BufReader;
-    let mut input = BufReader::new(std::fs::File::open(path)?);
-    let cert = rustls_pemfile::certs(&mut input)
-        .next()
-        .transpose()?
-        .ok_or_else(|| anyhow::anyhow!("missing root certificate"))?;
+    let input = BufReader::new(std::fs::File::open(path)?);
+    let cert = CertificateDer::from_pem_reader(input)?;
     // Windows CertId uses the SHA-1 digest of DER as a store selector.
     let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, cert.as_ref());
     Ok(digest.as_ref().iter().map(|b| format!("{b:02X}")).collect())

@@ -19,6 +19,9 @@ pub struct UserConfig {
     pub git_accel: bool,
     #[serde(default)]
     pub enabled_ecosystems: HashSet<String>,
+    /// Explicit opt-in to third-party Git refs/content; default Git is direct.
+    #[serde(default)]
+    pub public_git_repositories: HashSet<String>,
     /// 可选的远程候选池 JSON 地址（支持自举通过可用 GitHub 加速源拉取）
     #[serde(default)]
     pub remote_mirrors_url: Option<String>,
@@ -192,6 +195,7 @@ mod tests {
             github_accel: true,
             git_accel: true,
             enabled_ecosystems: HashSet::new(),
+            public_git_repositories: HashSet::new(),
             remote_mirrors_url: Some("https://example.com/mirrors.json".into()),
         };
         cfg.enabled_ecosystems.insert("npm".into());

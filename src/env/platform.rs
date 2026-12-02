@@ -58,7 +58,20 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
     backend::set_autostart(enabled)
 }
 pub fn apply_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
-    backend::apply_github(snapshot, port)
+    let existing: std::collections::HashSet<_> = snapshot
+        .entries
+        .iter()
+        .map(|entry| entry.key.clone())
+        .collect();
+    if let Err(error) = backend::apply_github(snapshot, port) {
+        snapshot.restore_selected(
+            &super::watchdog::default_state_path(),
+            |key| github_key(key) && !existing.contains(key),
+            super::watchdog::restore_entry,
+        )?;
+        return Err(error);
+    }
+    Ok(())
 }
 pub fn apply_git(snapshot: &mut EnvStateSnapshot, proxy_url: &str, ca_path: &Path) -> Result<()> {
     use super::git::{takeover, GIT_GITHUB_CA_KEY, GIT_GITHUB_PROXY_KEY};
@@ -92,15 +105,49 @@ pub fn apply_user_env(name: &str, value: &str) -> Result<TakeoverEntry> {
     backend::apply_user_env(name, value)
 }
 pub(super) fn takeover_env(snapshot: &mut EnvStateSnapshot, name: &str, value: &str) -> Result<()> {
+    if snapshot
+        .entries
+        .iter()
+        .any(|entry| entry.key == format!("env:{name}"))
+    {
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
-    backend::apply_env(name, value, |entry| {
+    let result = backend::apply_env(name, value, |entry| {
         snapshot.entries.push(entry.clone());
         snapshot.persist(&super::watchdog::default_state_path())
-    })?;
+    });
+    #[cfg(target_os = "macos")]
+    if let Err(error) = result {
+        snapshot.restore_selected(
+            &super::watchdog::default_state_path(),
+            |key| key == format!("env:{name}"),
+            restore_user_env,
+        )?;
+        return Err(error);
+    }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    snapshot.entries.push(apply_user_env(name, value)?);
+    snapshot.takeover(
+        &super::watchdog::default_state_path(),
+        TakeoverEntry {
+            key: format!("env:{name}"),
+            original_value: get_user_env(name)?,
+            applied_value: value.into(),
+        },
+        || apply_user_env(name, value).map(|_| ()),
+        restore_user_env,
+    )?;
     #[cfg(target_os = "linux")]
-    snapshot.entries.push(apply_user_env(name, value)?);
+    snapshot.takeover(
+        &super::watchdog::default_state_path(),
+        TakeoverEntry {
+            key: format!("env:{name}"),
+            original_value: get_user_env(name)?,
+            applied_value: value.into(),
+        },
+        || apply_user_env(name, value).map(|_| ()),
+        restore_user_env,
+    )?;
     Ok(())
 }
 pub(super) fn resume_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {

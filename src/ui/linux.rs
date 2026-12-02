@@ -1,13 +1,106 @@
+//! Linux tray through the freedesktop StatusNotifierItem service (no GTK).
 use crate::{
     core::scheduler::Scheduler,
     env::{manager::EnvManager, runtime::open_in_browser},
 };
+use ksni::{menu::StandardItem, TrayMethods};
 use std::sync::Arc;
+use tokio::sync::Notify;
 use tracing::{info, warn};
-use tray_icon::{
-    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
-    Icon, TrayIconBuilder,
-};
+
+static SHUTDOWN: Notify = Notify::const_new();
+
+pub async fn shutdown_requested() {
+    SHUTDOWN.notified().await;
+}
+
+struct LinuxTray {
+    ui_url: String,
+    port: u16,
+    icon: ksni::Icon,
+    scheduler: Arc<Scheduler>,
+    env_mgr: Arc<EnvManager>,
+}
+
+impl ksni::Tray for LinuxTray {
+    fn id(&self) -> String {
+        "dev-accel".into()
+    }
+    fn title(&self) -> String {
+        format!("dev-accel 运行中 (127.0.0.1:{})", self.port)
+    }
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        vec![self.icon.clone()]
+    }
+    fn activate(&mut self, _: i32, _: i32) {
+        open_in_browser(&self.ui_url);
+    }
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        vec![
+            StandardItem {
+                label: self.title(),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+            ksni::MenuItem::Separator,
+            StandardItem {
+                label: "打开 Web 控制台".into(),
+                activate: Box::new(|tray: &mut Self| open_in_browser(&tray.ui_url)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "立即重新测速".into(),
+                activate: Box::new(|tray: &mut Self| {
+                    let scheduler = Arc::clone(&tray.scheduler);
+                    tokio::spawn(async move { scheduler.probe_all(8).await });
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "还原系统接管配置".into(),
+                activate: Box::new(|tray: &mut Self| {
+                    let manager = Arc::clone(&tray.env_mgr);
+                    tokio::spawn(async move {
+                        if let Err(error) = manager.restore_all().await {
+                            warn!(%error, "restore failed");
+                        }
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "安全退出（并还原配置）".into(),
+                // Main owns restoration and runtime cleanup; don't exit here.
+                activate: Box::new(|_: &mut Self| SHUTDOWN.notify_one()),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+}
+
+fn load_icon() -> anyhow::Result<ksni::Icon> {
+    let image = image::load_from_memory_with_format(
+        include_bytes!("../../assets/icon.ico"),
+        image::ImageFormat::Ico,
+    )?
+    .into_rgba8();
+    let (width, height) = image.dimensions();
+    let mut data = image.into_raw();
+    // The SNI protocol requires network-order ARGB, not image's RGBA.
+    for pixel in data.chunks_exact_mut(4) {
+        pixel.rotate_right(1);
+    }
+    Ok(ksni::Icon {
+        width: width.try_into()?,
+        height: height.try_into()?,
+        data,
+    })
+}
 
 pub fn spawn(
     ui_url: String,
@@ -16,92 +109,39 @@ pub fn spawn(
     env_mgr: Arc<EnvManager>,
     rt_handle: tokio::runtime::Handle,
 ) {
-    std::thread::spawn(move || {
-        if let Err(error) = gtk::init() {
-            warn!(%error, "GTK unavailable; Linux tray is disabled");
-            return;
+    rt_handle.spawn(async move {
+        let icon = match load_icon() {
+            Ok(icon) => icon,
+            Err(error) => {
+                warn!(%error, "failed to decode Linux tray icon");
+                return;
+            }
+        };
+        let tray = LinuxTray {
+            ui_url,
+            port,
+            icon,
+            scheduler,
+            env_mgr,
+        };
+        match tray.spawn().await {
+            Ok(_handle) => {
+                info!("Linux StatusNotifierItem tray ready");
+                std::future::pending::<()>().await;
+            }
+            Err(error) => warn!(%error, "Linux tray unavailable; Web console remains available"),
         }
-
-        let icon = match image::load_from_memory_with_format(
-            include_bytes!("../../assets/icon.ico"),
-            image::ImageFormat::Ico,
-        ) {
-            Ok(image) => {
-                let image = image.into_rgba8();
-                let (width, height) = image.dimensions();
-                match Icon::from_rgba(image.into_raw(), width, height) {
-                    Ok(icon) => icon,
-                    Err(error) => {
-                        warn!(%error, "failed to decode tray icon");
-                        return;
-                    }
-                }
-            }
-            Err(error) => {
-                warn!(%error, "failed to load tray icon");
-                return;
-            }
-        };
-
-        let menu = Menu::new();
-        let status = MenuItem::new(format!("dev-accel 运行中 (127.0.0.1:{port})"), false, None);
-        let open = MenuItem::new("打开 Web 控制台", true, None);
-        let probe = MenuItem::new("立即重新测速", true, None);
-        let restore = MenuItem::new("还原系统接管配置", true, None);
-        let quit = MenuItem::new("安全退出（并还原配置）", true, None);
-        let ids = [
-            open.id().clone(),
-            probe.id().clone(),
-            restore.id().clone(),
-            quit.id().clone(),
-        ];
-        let _ = menu.append(&status);
-        let separator = PredefinedMenuItem::separator();
-        let _ = menu.append(&separator);
-        let _ = menu.append(&open);
-        let _ = menu.append(&probe);
-        let _ = menu.append(&restore);
-        let _ = menu.append(&quit);
-        let tray = match TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_icon(icon)
-            .with_tooltip("dev-accel")
-            .build()
-        {
-            Ok(tray) => tray,
-            Err(error) => {
-                warn!(%error, "failed to create Linux tray icon");
-                return;
-            }
-        };
-        info!("Linux system tray icon created");
-        let menu_rx = MenuEvent::receiver();
-        let ui_url_for_events = ui_url.clone();
-        let scheduler_for_events = Arc::clone(&scheduler);
-        let env_mgr_for_events = Arc::clone(&env_mgr);
-        std::thread::spawn(move || {
-            while let Ok(event) = menu_rx.recv() {
-                if event.id == ids[0] {
-                    open_in_browser(&ui_url_for_events);
-                } else if event.id == ids[1] {
-                    let scheduler = Arc::clone(&scheduler_for_events);
-                    rt_handle.spawn(async move { scheduler.probe_all(8).await });
-                } else if event.id == ids[2] {
-                    let manager = Arc::clone(&env_mgr_for_events);
-                    rt_handle.spawn(async move {
-                        if let Err(error) = manager.restore_all().await {
-                            warn!(%error, "restore failed");
-                        }
-                    });
-                } else if event.id == ids[3] {
-                    if let Err(error) = rt_handle.block_on(env_mgr_for_events.restore_on_exit()) {
-                        warn!(%error, "restore on exit failed");
-                    }
-                    std::process::exit(0);
-                }
-            }
-        });
-        let _tray = tray;
-        gtk::main();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_icon_has_valid_argb_size() {
+        let icon = load_icon().unwrap();
+        assert!(icon.width > 0 && icon.height > 0);
+        assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
+    }
 }

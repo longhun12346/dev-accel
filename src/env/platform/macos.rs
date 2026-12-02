@@ -14,6 +14,7 @@ use core_foundation::{
     propertylist,
 };
 use plist::Value;
+use rustls::pki_types::{pem::PemObject, CertificateDer};
 use security_framework::{
     certificate::SecCertificate,
     trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate},
@@ -44,11 +45,8 @@ pub fn capabilities() -> Capabilities {
 fn root_cert(path: &Path) -> Result<SecCertificate> {
     parse_cert(std::io::BufReader::new(std::fs::File::open(path)?))
 }
-fn parse_cert(mut file: impl std::io::BufRead) -> Result<SecCertificate> {
-    let der = rustls_pemfile::certs(&mut file)
-        .next()
-        .transpose()?
-        .context("missing root CA")?;
+fn parse_cert(file: impl std::io::BufRead) -> Result<SecCertificate> {
+    let der = CertificateDer::from_pem_reader(file)?;
     Ok(SecCertificate::from_der(&der)?)
 }
 fn local_root() -> Result<SecCertificate> {
@@ -323,9 +321,25 @@ pub(super) fn apply_pac(
         );
         return Ok(());
     }
+    let previous_len = snapshot.entries.len();
+    let keys: std::collections::HashSet<_> =
+        entries.iter().map(|entry| entry.key.clone()).collect();
     snapshot.entries.extend(entries);
-    snapshot.persist(&default_state_path())?;
-    session.commit()
+    if let Err(error) = snapshot.persist(&default_state_path()) {
+        // SCPreferences changes are still private to this uncommitted session.
+        snapshot.entries.truncate(previous_len);
+        return Err(error);
+    }
+    if let Err(error) = session.commit() {
+        drop(session);
+        snapshot.restore_selected(
+            &default_state_path(),
+            |key| keys.contains(key),
+            |entry| restore_pac(entry, interactive).context("invalid PAC entry")?,
+        )?;
+        return Err(error);
+    }
+    Ok(())
 }
 pub fn restore(entry: &TakeoverEntry) -> Option<Result<bool>> {
     restore_pac(entry, true)

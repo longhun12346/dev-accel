@@ -1,5 +1,5 @@
 use crate::env::runtime::silent_command;
-use crate::env::state::TakeoverEntry;
+use crate::env::state::{EnvStateSnapshot, TakeoverEntry};
 use anyhow::Result;
 
 #[cfg(windows)]
@@ -38,12 +38,12 @@ pub fn get_user_env(name: &str) -> Result<Option<String>> {
 /// 写入当前用户环境变量并广播 `WM_SETTINGCHANGE`
 #[cfg(windows)]
 pub fn apply_user_env(name: &str, value: &str) -> Result<TakeoverEntry> {
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+    use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
 
     let original = get_user_env(name)?;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let key = hkcu.open_subkey_with_flags(USER_ENV_SUBKEY, KEY_WRITE)?;
+    let (key, _) = hkcu.create_subkey(USER_ENV_SUBKEY)?;
     key.set_value(name, &value)?;
     broadcast_env_change();
     Ok(TakeoverEntry {
@@ -266,4 +266,31 @@ fn get_goproxy() -> Result<Option<String>> {
     } else {
         Ok(Some(val))
     }
+}
+
+pub(super) fn takeover_tool(snapshot: &mut EnvStateSnapshot, key: &str, value: &str) -> Result<()> {
+    if snapshot.entries.iter().any(|entry| entry.key == key) {
+        return Ok(());
+    }
+    let (original, applied) = match key {
+        "npm:registry" => (get_npm_registry()?, value.to_owned()),
+        "pip:global.index-url" => (get_pip_index()?, value.to_owned()),
+        "go:GOPROXY" => (get_goproxy()?, format!("{value},direct")),
+        _ => anyhow::bail!("unsupported tool key"),
+    };
+    snapshot.takeover(
+        &crate::env::watchdog::default_state_path(),
+        TakeoverEntry {
+            key: key.into(),
+            original_value: original,
+            applied_value: applied,
+        },
+        || match key {
+            "npm:registry" => apply_npm_registry(value).map(|_| ()),
+            "pip:global.index-url" => apply_pip_index(value).map(|_| ()),
+            "go:GOPROXY" => apply_goproxy(value).map(|_| ()),
+            _ => unreachable!(),
+        },
+        crate::env::watchdog::restore_entry,
+    )
 }

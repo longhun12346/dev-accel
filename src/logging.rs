@@ -21,7 +21,11 @@ pub fn init_logging() -> Result<PathBuf> {
     let log_dir = default_log_dir();
     std::fs::create_dir_all(&log_dir)?;
 
-    let file_appender = tracing_appender::rolling::daily(&log_dir, "dev-accel.log");
+    let file_appender = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("dev-accel.log")
+        .max_log_files(7)
+        .build(&log_dir)?;
 
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("dev_accel=info,warn"));

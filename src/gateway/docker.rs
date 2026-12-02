@@ -27,7 +27,6 @@ struct CachedToken {
 pub struct DockerGateway {
     scheduler: Arc<Scheduler>,
     no_redirect_client: Client,
-    token_client: Client,
     /// (node_id, scope) -> CachedToken
     refresh_locks: [tokio::sync::Mutex<()>; 32],
     tokens: RwLock<HashMap<(String, String), CachedToken>>,
@@ -35,21 +34,12 @@ pub struct DockerGateway {
 
 impl DockerGateway {
     pub fn new(scheduler: Arc<Scheduler>) -> anyhow::Result<Self> {
-        let no_redirect_client = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-
-        let token_client = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
-            .build()?;
+        let no_redirect_client =
+            crate::core::network::client(Duration::from_secs(120), None, false)?;
 
         Ok(Self {
             scheduler,
             no_redirect_client,
-            token_client,
             refresh_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             tokens: RwLock::new(HashMap::new()),
         })
@@ -151,6 +141,12 @@ impl DockerGateway {
     ) -> Result<Response<GatewayBody>, (Option<u16>, String)> {
         let base = base_url.trim_end_matches('/');
         let url = format!("{base}{path_and_query}");
+        let origin =
+            reqwest::Url::parse(base_url).map_err(|_| (None, "invalid registry URL".into()))?;
+        let target =
+            reqwest::Url::parse(&url).map_err(|_| (None, "invalid registry URL".into()))?;
+        crate::core::network::validate(&target, Some(&origin))
+            .map_err(|_| (None, "blocked registry URL".into()))?;
 
         let cached_token = if let Some(sc) = scope {
             self.get_cached_token(node_id, sc).await
@@ -161,19 +157,26 @@ impl DockerGateway {
         let mut resp = self
             .send_once(method, &url, ua, accept, cached_token.as_deref())
             .await
-            .map_err(|e| (None, format!("upstream-connect: {e}")))?;
+            .map_err(|e| (None, format!("upstream-connect: {}", e.without_url())))?;
 
         // 若上游返回 401，自动按 WWW-Authenticate 换取 Token 并重试一次
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             if let Some(sc) = scope {
                 if let Some(new_token) = self
-                    .fetch_and_cache_token(node_id, resp.headers(), sc, ua, cached_token.as_deref())
+                    .fetch_and_cache_token(
+                        node_id,
+                        resp.headers(),
+                        sc,
+                        ua,
+                        cached_token.as_deref(),
+                        base_url,
+                    )
                     .await
                 {
                     resp = self
                         .send_once(method, &url, ua, accept, Some(&new_token))
                         .await
-                        .map_err(|e| (None, format!("upstream-retry: {e}")))?;
+                        .map_err(|e| (None, format!("upstream-retry: {}", e.without_url())))?;
                 }
             }
         }
@@ -185,15 +188,22 @@ impl DockerGateway {
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
             {
-                debug!(node = %node_id, location = %loc, "following docker redirect without Authorization");
-                let redir_req = self
-                    .token_client
-                    .request(to_reqwest_method(method), loc)
+                let location = target
+                    .join(loc)
+                    .map_err(|_| (None, "invalid registry redirect".into()))?;
+                crate::core::network::validate(&location, Some(&origin))
+                    .map_err(|_| (None, "blocked registry redirect".into()))?;
+                debug!(node = %node_id, "following docker redirect without Authorization");
+                let client =
+                    crate::core::network::client(Duration::from_secs(120), Some(&origin), true)
+                        .map_err(|_| (None, "registry redirect client error".into()))?;
+                let redir_req = client
+                    .request(to_reqwest_method(method), location)
                     .header(USER_AGENT, ua);
                 resp = redir_req
                     .send()
                     .await
-                    .map_err(|e| (None, format!("redirect-fetch: {e}")))?;
+                    .map_err(|e| (None, format!("redirect-fetch: {}", e.without_url())))?;
             }
         }
 
@@ -263,6 +273,7 @@ impl DockerGateway {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_and_cache_token(
         &self,
         node_id: &str,
@@ -270,6 +281,7 @@ impl DockerGateway {
         scope: &str,
         ua: &str,
         rejected: Option<&str>,
+        origin: &str,
     ) -> Option<String> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hash = DefaultHasher::new();
@@ -283,8 +295,7 @@ impl DockerGateway {
             }
         }
         let issued = Instant::now();
-        let response =
-            crate::core::registry_auth::fetch(&self.token_client, headers, scope, ua).await?;
+        let response = crate::core::registry_auth::fetch(headers, scope, ua, origin).await?;
         let ttl_secs = cache_lifetime(response.expires_in);
         let token = response.into_value()?;
         let expires_at = issued + Duration::from_secs(ttl_secs);

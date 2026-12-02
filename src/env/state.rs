@@ -31,6 +31,30 @@ pub struct EnvStateSnapshot {
 }
 
 impl EnvStateSnapshot {
+    /// Write-ahead journal + compensating rollback. Never mutate external state
+    /// if the durable original cannot be recorded.
+    pub(crate) fn takeover(
+        &mut self,
+        path: &Path,
+        entry: TakeoverEntry,
+        apply: impl FnOnce() -> anyhow::Result<()>,
+        restore: impl FnMut(&TakeoverEntry) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        if self.entries.iter().any(|e| e.key == entry.key) {
+            return Ok(());
+        }
+        let key = entry.key.clone();
+        self.entries.push(entry);
+        if let Err(error) = self.persist(path) {
+            self.entries.pop();
+            return Err(error);
+        }
+        if let Err(error) = apply() {
+            self.restore_selected(path, |id| id == key, restore)?;
+            return Err(error);
+        }
+        Ok(())
+    }
     pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
         atomic_write(path, &serde_json::to_vec_pretty(self)?)
     }
@@ -120,6 +144,8 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     #[cfg(not(windows))]
     {
         file.persist(path)?;
+        // Persist the rename as well as the contents before external mutation.
+        std::fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
         Ok(())
     }
 }
@@ -127,6 +153,50 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_precedes_write_and_compensates_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut snapshot = EnvStateSnapshot::default();
+        let entry = TakeoverEntry {
+            key: "test".into(),
+            original_value: Some("old".into()),
+            applied_value: "new".into(),
+        };
+        let restored = std::cell::Cell::new(false);
+        assert!(snapshot
+            .takeover(
+                &path,
+                entry.clone(),
+                || {
+                    assert_eq!(
+                        EnvStateSnapshot::load_from(&path)?.unwrap().entries,
+                        vec![entry.clone()]
+                    );
+                    anyhow::bail!("partial write failed")
+                },
+                |_| {
+                    restored.set(true);
+                    Ok(true)
+                }
+            )
+            .is_err());
+        assert!(restored.get());
+        assert!(snapshot.entries.is_empty());
+        assert!(!path.exists());
+        let bad = dir.path().join("file");
+        std::fs::write(&bad, "").unwrap();
+        assert!(snapshot
+            .takeover(
+                &bad.join("state.json"),
+                entry,
+                || panic!("must not write"),
+                |_| Ok(true)
+            )
+            .is_err());
+        assert!(snapshot.entries.is_empty());
+    }
 
     #[test]
     fn partial_restore_survives_restart_and_retries_only_pending_entries() {

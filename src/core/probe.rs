@@ -23,12 +23,7 @@ impl Prober {
             .user_agent("dev-accel/0.1")
             .build()?;
 
-        let no_redirect_client = Client::builder()
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(DOCKER_UA)
-            .build()?;
+        let no_redirect_client = super::network::client(timeout, None, false)?;
 
         Ok(Self {
             client,
@@ -247,10 +242,23 @@ impl Prober {
     async fn probe_docker_registry(&self, node: &MirrorNode) -> ProbeOutcome {
         let base = node.base_url.trim_end_matches('/');
         let t0 = Instant::now();
+        let origin = match reqwest::Url::parse(base) {
+            Ok(url) if super::network::validate(&url, Some(&url)).is_ok() => url,
+            _ => {
+                return fail(
+                    &node.id,
+                    Capability::DockerRegistry,
+                    t0,
+                    None,
+                    "blocked-registry-url",
+                )
+            }
+        };
 
         let v2_resp = match self
             .no_redirect_client
             .get(format!("{base}/v2/"))
+            .header("User-Agent", DOCKER_UA)
             .send()
             .await
         {
@@ -288,18 +296,29 @@ impl Prober {
         let accept = "application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json";
         let manifest_url = format!("{base}/v2/library/hello-world/manifests/latest");
 
-        let mut req = self
-            .client
+        let client = match super::network::client(Duration::from_secs(8), Some(&origin), true) {
+            Ok(client) => client,
+            Err(_) => {
+                return fail(
+                    &node.id,
+                    Capability::DockerRegistry,
+                    t0,
+                    None,
+                    "registry-client-error",
+                )
+            }
+        };
+        let mut req = client
             .get(&manifest_url)
             .header("User-Agent", DOCKER_UA)
             .header("Accept", accept);
 
         if v2_code == 401 {
             match crate::core::registry_auth::fetch(
-                &self.client,
                 v2_resp.headers(),
                 "repository:library/hello-world:pull",
                 DOCKER_UA,
+                &manifest_url,
             )
             .await
             .and_then(|t| t.into_value())
@@ -338,8 +357,12 @@ impl Prober {
                         format!("manifest-http-{code}"),
                     );
                 }
-                match resp.json::<serde_json::Value>().await {
-                    Ok(v) if v.get("schemaVersion").is_some() || v.get("manifests").is_some() => {
+                let manifest = match super::network::bounded_bytes(resp, 1024 * 1024).await {
+                    Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
+                    Err(_) => None,
+                };
+                match manifest {
+                    Some(v) if v.get("schemaVersion").is_some() || v.get("manifests").is_some() => {
                         ProbeOutcome {
                             node_id: node.id.clone(),
                             capability: Capability::DockerRegistry,

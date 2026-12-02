@@ -9,7 +9,7 @@ use crate::env::platform::{
 use crate::env::platform::{is_autostart_enabled, set_autostart, takeover_env};
 use crate::env::runtime::default_app_data_dir;
 use crate::env::state::EnvStateSnapshot;
-use crate::env::user_env::{apply_goproxy, apply_npm_registry, apply_pip_index};
+use crate::env::user_env::takeover_tool;
 use crate::env::watchdog::{default_state_path, restore_entry, restore_snapshot};
 use crate::logging::default_log_path;
 use anyhow::Result;
@@ -58,6 +58,30 @@ pub struct EnvManager {
 }
 
 impl EnvManager {
+    /// Restore opt-in tool preferences only after healthy mirror selection.
+    /// CA availability must not prevent non-TLS-interception ecosystems.
+    pub async fn apply_saved_ecosystems(
+        &self,
+        ecosystems: &[crate::core::ecosystem::EcosystemStatus],
+    ) {
+        for ecosystem in ecosystems {
+            if ecosystem.supports_toggle {
+                if let Some(best) = &ecosystem.best.as_ref().filter(|best| best.ok) {
+                    if let Err(error) = self
+                        .set_ecosystem_accel_inner(
+                            &ecosystem.id,
+                            true,
+                            Some(&best.mirror_url),
+                            true,
+                        )
+                        .await
+                    {
+                        tracing::warn!(id = %ecosystem.id, %error, "生态偏好恢复失败，可从面板重试");
+                    }
+                }
+            }
+        }
+    }
     pub fn new(port: u16) -> Self {
         Self {
             port,
@@ -301,7 +325,27 @@ impl EnvManager {
         enabled: bool,
         mirror_url: Option<&str>,
     ) -> Result<()> {
+        self.set_ecosystem_accel_inner(eco_id, enabled, mirror_url, false)
+            .await
+    }
+
+    async fn set_ecosystem_accel_inner(
+        &self,
+        eco_id: &str,
+        enabled: bool,
+        mirror_url: Option<&str>,
+        saved_only: bool,
+    ) -> Result<()> {
         let mut snap = self.snapshot.lock().await;
+        // Re-check under the same lock as user toggles/restore-all. A stale
+        // startup probe must never undo a user's freshly disabled preference.
+        if saved_only
+            && !UserConfig::load_or_default(&default_config_path())
+                .enabled_ecosystems
+                .contains(eco_id)
+        {
+            return Ok(());
+        }
 
         let keys_for_eco: &[&str] = match eco_id {
             "npm" => &["npm:registry"],
@@ -320,36 +364,35 @@ impl EnvManager {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("暂无可用镜像地址，请等待测速完成"))?;
 
-            // 若已有旧接管项，先移除避免重复
-            if snap
-                .entries
-                .iter()
-                .any(|e| keys_for_eco.contains(&e.key.as_str()))
-            {
-                return Ok(());
-            }
-
-            match eco_id {
-                "npm" => snap.entries.push(apply_npm_registry(url)?),
-                "pypi" => {
-                    // 同时覆盖 pip（立即生效）与 uv（UV_DEFAULT_INDEX 环境变量，新开终端生效）
-                    if let Ok(pip_entry) = apply_pip_index(url) {
-                        snap.entries.push(pip_entry);
-                        snap.persist(&default_state_path())?;
+            let existing: std::collections::HashSet<_> =
+                snap.entries.iter().map(|e| e.key.clone()).collect();
+            let result: Result<()> = (|| {
+                match eco_id {
+                    "npm" => takeover_tool(&mut snap, "npm:registry", url)?,
+                    "pypi" => {
+                        // 同时覆盖 pip（立即生效）与 uv（UV_DEFAULT_INDEX 环境变量，新开终端生效）
+                        takeover_tool(&mut snap, "pip:global.index-url", url)?;
+                        takeover_env(&mut snap, "UV_DEFAULT_INDEX", url)?;
                     }
-                    takeover_env(&mut snap, "UV_DEFAULT_INDEX", url)?;
+                    "go" => takeover_tool(&mut snap, "go:GOPROXY", url)?,
+                    "hf" => takeover_env(&mut snap, "HF_ENDPOINT", url)?,
+                    "rustup" => {
+                        let base = url.trim_end_matches('/');
+                        takeover_env(&mut snap, "RUSTUP_DIST_SERVER", base)?;
+                        takeover_env(&mut snap, "RUSTUP_UPDATE_ROOT", &format!("{base}/rustup"))?;
+                    }
+                    _ => unreachable!(),
                 }
-                "go" => snap.entries.push(apply_goproxy(url)?),
-                "hf" => takeover_env(&mut snap, "HF_ENDPOINT", url)?,
-                "rustup" => {
-                    let base = url.trim_end_matches('/');
-                    takeover_env(&mut snap, "RUSTUP_DIST_SERVER", base)?;
-                    snap.persist(&default_state_path())?;
-                    takeover_env(&mut snap, "RUSTUP_UPDATE_ROOT", &format!("{base}/rustup"))?;
-                }
-                _ => unreachable!(),
+                Ok(())
+            })();
+            if let Err(error) = result {
+                snap.restore_selected(
+                    &default_state_path(),
+                    |key| keys_for_eco.contains(&key) && !existing.contains(key),
+                    restore_entry,
+                )?;
+                return Err(error);
             }
-            snap.persist(&default_state_path())?;
         } else {
             snap.restore_selected(
                 &default_state_path(),
@@ -357,13 +400,15 @@ impl EnvManager {
                 restore_entry,
             )?;
         }
-        self.update_user_config(|c| {
-            if enabled {
-                c.enabled_ecosystems.insert(eco_id.to_string());
-            } else {
-                c.enabled_ecosystems.remove(eco_id);
-            }
-        })?;
+        if !saved_only {
+            self.update_user_config(|c| {
+                if enabled {
+                    c.enabled_ecosystems.insert(eco_id.to_string());
+                } else {
+                    c.enabled_ecosystems.remove(eco_id);
+                }
+            })?;
+        }
         Ok(())
     }
 
