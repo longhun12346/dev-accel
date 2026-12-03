@@ -67,7 +67,12 @@ pub(crate) fn validate(url: &Url, origin: Option<&Url>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn client(timeout: Duration, origin: Option<&Url>, redirects: bool) -> Result<Client> {
+/// Registry / probe client.
+///
+/// `read` is a **stall timeout** (maximum gap between two body chunks), not a
+/// total request deadline: large layer / asset downloads legitimately take
+/// minutes, and a total deadline would cut the stream mid-transfer.
+pub(crate) fn client(read: Duration, origin: Option<&Url>, redirects: bool) -> Result<Client> {
     let origin = origin.cloned();
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if !redirects {
@@ -83,8 +88,57 @@ pub(crate) fn client(timeout: Duration, origin: Option<&Url>, redirects: bool) -
         .dns_resolver(Arc::new(PublicDns))
         .redirect(policy)
         .connect_timeout(Duration::from_secs(5))
-        .timeout(timeout)
+        .read_timeout(read)
         .build()?)
+}
+
+/// GitHub forwarding client (MITM + `/gh/` entry).
+///
+/// Unlike the registry client this keeps the user's proxy environment (corporate
+/// egress proxies are common), but applies the same DNS / redirect guarding so a
+/// compromised mirror cannot bounce the request into the local network.
+/// `read` is again a stall timeout, never a total deadline.
+pub(crate) fn forwarding_client(read: Duration) -> Result<Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == attempt.url().origin());
+        if same_origin || validate(attempt.url(), None).is_ok() {
+            attempt.follow()
+        } else {
+            attempt.error("blocked upstream redirect")
+        }
+    });
+    let mut builder = Client::builder().redirect(policy);
+    // When an egress proxy is configured the proxy host itself is usually an
+    // internal name that our public resolver cannot resolve, and the proxy is
+    // the component doing the outbound connection; pinning DNS there would
+    // break corporate networks without adding SSRF protection.
+    if !proxy_configured() {
+        builder = builder.dns_resolver(Arc::new(PublicDns));
+    }
+    Ok(builder
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(read)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .build()?)
+}
+
+fn proxy_configured() -> bool {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
 }
 
 pub(crate) async fn bounded_bytes(

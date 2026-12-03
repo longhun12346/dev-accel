@@ -34,8 +34,10 @@ pub struct DockerGateway {
 
 impl DockerGateway {
     pub fn new(scheduler: Arc<Scheduler>) -> anyhow::Result<Self> {
+        // Stall timeout, not a total deadline: a slow mirror must still be able
+        // to stream a multi-hundred-MiB layer to completion.
         let no_redirect_client =
-            crate::core::network::client(Duration::from_secs(120), None, false)?;
+            crate::core::network::client(Duration::from_secs(60), None, false)?;
 
         Ok(Self {
             scheduler,
@@ -195,7 +197,7 @@ impl DockerGateway {
                     .map_err(|_| (None, "blocked registry redirect".into()))?;
                 debug!(node = %node_id, "following docker redirect without Authorization");
                 let client =
-                    crate::core::network::client(Duration::from_secs(120), Some(&origin), true)
+                    crate::core::network::client(Duration::from_secs(60), Some(&origin), true)
                         .map_err(|_| (None, "registry redirect client error".into()))?;
                 let redir_req = client
                     .request(to_reqwest_method(method), location)
@@ -333,12 +335,34 @@ pub fn extract_pull_scope(path_and_query: &str) -> Option<String> {
     for marker in ["/manifests/", "/blobs/", "/tags/"] {
         if let Some(idx) = rest.find(marker) {
             let repo = &rest[..idx];
-            if !repo.is_empty() {
+            if !repo.is_empty() && repo_is_well_formed(repo) {
                 return Some(format!("repository:{repo}:pull"));
             }
         }
     }
     None
+}
+
+/// 仓库名只允许 Docker 规定的字符集，避免把任意字符串（换行、空格、控制字符）
+/// 拼进 `repository:<name>:pull` 去换取 token。
+fn repo_is_well_formed(repo: &str) -> bool {
+    if repo.len() > 255 {
+        return false;
+    }
+    let mut segments = 0;
+    for segment in repo.split('/') {
+        if segment.is_empty() || segment.len() > 128 || segment.starts_with('.') {
+            return false;
+        }
+        if !segment
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+        {
+            return false;
+        }
+        segments += 1;
+    }
+    segments >= 1
 }
 
 fn cache_lifetime(ttl: Option<u64>) -> u64 {
@@ -363,6 +387,21 @@ fn text_response(status: StatusCode, body: &'static str) -> Response<GatewayBody
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_malformed_repository_in_pull_scope() {
+        assert_eq!(
+            extract_pull_scope("/v2/library/nginx/manifests/latest").as_deref(),
+            Some("repository:library/nginx:pull")
+        );
+        assert_eq!(
+            extract_pull_scope("/v2/Library/Nginx/manifests/latest"),
+            None
+        );
+        assert_eq!(extract_pull_scope("/v2/bad repo/manifests/latest"), None);
+        assert_eq!(extract_pull_scope("/v2/../etc/manifests/latest"), None);
+        assert_eq!(extract_pull_scope("/v2//manifests/latest"), None);
+    }
 
     #[test]
     fn test_extract_pull_scope() {

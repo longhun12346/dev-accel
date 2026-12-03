@@ -8,7 +8,7 @@ use crate::env::platform::{
 };
 use crate::env::platform::{is_autostart_enabled, set_autostart, takeover_env};
 use crate::env::runtime::default_app_data_dir;
-use crate::env::state::EnvStateSnapshot;
+use crate::env::state::{EnvStateSnapshot, TakeoverEntry};
 use crate::env::user_env::takeover_tool;
 use crate::env::watchdog::{default_state_path, restore_entry, restore_snapshot};
 use crate::logging::default_log_path;
@@ -41,6 +41,8 @@ pub struct EnvStatusView {
     pub docker_mirror_url: String,
     pub winget_downloader: String,
     pub pac_url: String,
+    /// 运行期是否临时替换了用户原有的 PAC（公司内网分流将失效，直到关闭加速）
+    pub pac_replaced: bool,
     pub git_proxy: String,
     pub log_path: String,
     pub mirrors_path: String,
@@ -87,6 +89,7 @@ impl EnvManager {
             port,
             snapshot: Mutex::new(EnvStateSnapshot {
                 pid: std::process::id(),
+                pid_start: crate::env::watchdog::process_start_time(std::process::id()),
                 entries: Vec::new(),
             }),
             sys_cache: RwLock::new(None),
@@ -164,6 +167,7 @@ impl EnvManager {
         ) = self.read_system_probe().await;
 
         let snap = self.snapshot.lock().await;
+        let pac_replaced = existing_pac_replaced(&snap.entries);
         let github_accel_enabled = snap.entries.iter().any(|e| platform::github_key(&e.key));
         let git_accel_enabled = snap.entries.iter().any(|e| platform::git_key(&e.key));
 
@@ -209,6 +213,7 @@ impl EnvManager {
             docker_mirror_url: format!("http://127.0.0.1:{}", self.port),
             winget_downloader,
             pac_url,
+            pac_replaced,
             git_proxy,
             log_path: default_log_path().display().to_string(),
             mirrors_path: default_mirrors_path().display().to_string(),
@@ -279,6 +284,11 @@ impl EnvManager {
         let mut snap = self.snapshot.lock().await;
         if enabled {
             platform::apply_github(&mut snap, self.port)?;
+            if existing_pac_replaced(&snap.entries) {
+                tracing::warn!(
+                    "已临时替换系统原有 PAC：加速期间非 GitHub 域名的企业代理分流会失效，关闭加速后自动还原"
+                );
+            }
         } else {
             snap.restore_selected(&default_state_path(), platform::github_key, restore_entry)?;
         }
@@ -429,4 +439,29 @@ impl EnvManager {
         let mut snap = self.snapshot.lock().await;
         restore_snapshot(&mut snap, &default_state_path())
     }
+}
+
+/// 用户是否本来就配置了自己的 PAC（Windows AutoConfigURL / GNOME autoconfig-url）。
+/// 若是，加速期间等于临时替换，需要在面板与日志里明确提示。
+fn existing_pac_replaced(entries: &[TakeoverEntry]) -> bool {
+    entries
+        .iter()
+        .filter(|entry| platform::github_key(&entry.key))
+        .filter_map(|entry| entry.original_value.as_deref())
+        .any(|original| {
+            if original.trim().is_empty() {
+                return false;
+            }
+            if let Ok(map) =
+                serde_json::from_str::<std::collections::BTreeMap<String, String>>(original)
+            {
+                return map
+                    .get("autoconfig-url")
+                    .map(|value| !value.trim().is_empty())
+                    .unwrap_or(false);
+            }
+            original.starts_with("http://")
+                || original.starts_with("https://")
+                || original.starts_with("file:")
+        })
 }
