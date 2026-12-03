@@ -24,6 +24,7 @@ impl LocalCaBundle {
         root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         root_params.not_before = date_time_ymd(2025, 1, 1);
         root_params.not_after = date_time_ymd(2045, 1, 1);
+        root_params.use_authority_key_identifier_extension = true;
         let mut root_dn = DistinguishedName::new();
         root_dn.push(DnType::CommonName, "dev-accel Local Root CA");
         root_dn.push(DnType::OrganizationName, "dev-accel");
@@ -38,6 +39,7 @@ impl LocalCaBundle {
         inter_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         inter_params.not_before = date_time_ymd(2025, 1, 1);
         inter_params.not_after = date_time_ymd(2045, 1, 1);
+        inter_params.use_authority_key_identifier_extension = true;
         let mut inter_dn = DistinguishedName::new();
         inter_dn.push(
             DnType::CommonName,
@@ -119,7 +121,10 @@ impl LocalCaBundle {
         let mut leaf_params = CertificateParams::default();
         leaf_params.is_ca = IsCa::NoCa;
         leaf_params.not_before = date_time_ymd(2025, 1, 1);
-        leaf_params.not_after = date_time_ymd(2035, 1, 1);
+        // Apple 平台要求 TLS 服务器证书有效期不超过 825 天，同时 RFC 5280
+        // 要求非自签证书带 AuthorityKeyIdentifier。
+        leaf_params.not_after = date_time_ymd(2027, 1, 1);
+        leaf_params.use_authority_key_identifier_extension = true;
         leaf_params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyEncipherment,
