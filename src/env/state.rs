@@ -27,6 +27,9 @@ impl TakeoverEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EnvStateSnapshot {
     pub pid: u32,
+    /// Linux 上记录进程启动时间（clock ticks），用于识别 PID 复用；其他平台为 None
+    #[serde(default)]
+    pub pid_start: Option<u64>,
     pub entries: Vec<TakeoverEntry>,
 }
 
@@ -204,6 +207,7 @@ mod tests {
             std::env::temp_dir().join(format!("dev-accel-restore-{}.json", rand::random::<u64>()));
         let mut snap = EnvStateSnapshot {
             pid: 42,
+            pid_start: None,
             entries: ["done", "user-edited", "locked", "other"]
                 .map(|key| TakeoverEntry {
                     key: key.into(),

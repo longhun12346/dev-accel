@@ -23,7 +23,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 open = "5"
 rand = "0.8"
-rcgen = "0.13"
+rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
@@ -34,6 +34,9 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ip_network = "0.4.1"
+
+[dev-dependencies]
+x509-parser = { version = "0.16", features = ["verify"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 shlex = "1"
@@ -69,7 +72,7 @@ windows-sys = { version = "0.59", features = [
 winres = "0.1"
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true

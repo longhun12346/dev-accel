@@ -58,7 +58,7 @@ pub fn run_watchdog_loop(target_pid: u32, state_path: &Path) -> Result<()> {
     let _recovery_lock = lock_recovery(state_path)?;
 
     if let Some(mut snapshot) = EnvStateSnapshot::load_from(state_path)? {
-        if snapshot.pid == target_pid {
+        if snapshot.pid == target_pid && !recorded_process_alive(&snapshot, target_pid) {
             warn!(
                 target_pid,
                 "main process exited unexpectedly, restoring env snapshot"
@@ -91,8 +91,49 @@ fn wait_for_process_exit(pid: u32) {
 
 #[cfg(not(windows))]
 fn wait_for_process_exit(pid: u32) {
-    while is_process_alive(pid) {
+    // 记录启动时间，避免 PID 被复用后误判为"主进程仍存活"而永不还原。
+    let expected_start = process_start_time(pid);
+    while is_process_alive_with_start(pid, expected_start) {
         std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// Linux 上 `/proc/<pid>/stat` 的第 22 个字段是进程启动时间（自开机以来的时钟滴答），
+/// 同一个 PID 被复用给新进程时该值必然不同。其他平台返回 None。
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm 字段可能包含空格与括号，先从右括号处切开
+    let tail = stat.get(stat.rfind(')')? + 1..)?;
+    let fields: Vec<&str> = tail.split_whitespace().collect();
+    // tail 的第 1 个字段是原第 3 字段（state），starttime 是原第 22 字段
+    fields.get(19)?.parse().ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn process_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// 快照记录的进程是否仍是"同一个"进程（PID + 启动时间双重校验）。
+fn recorded_process_alive(snapshot: &EnvStateSnapshot, pid: u32) -> bool {
+    if snapshot.pid != pid {
+        return false;
+    }
+    match snapshot.pid_start {
+        Some(start) => process_start_time(pid) == Some(start),
+        None => is_process_alive(pid),
+    }
+}
+
+/// 进程存活且启动时间匹配（无启动时间信息时退化为仅判存活）。
+pub fn is_process_alive_with_start(pid: u32, expected_start: Option<u64>) -> bool {
+    if !is_process_alive(pid) {
+        return false;
+    }
+    match expected_start {
+        Some(start) => process_start_time(pid) == Some(start),
+        None => true,
     }
 }
 

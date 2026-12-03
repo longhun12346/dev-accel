@@ -114,3 +114,23 @@ jobs:
           wait "$gateway"
           trap - EXIT
           test ! -e "$DEV_ACCEL_HOME/runtime.json"
+
+  msrv:
+    # Cargo.toml 声明 rust-version = "1.92"，这里用最小版本实际编译一次，
+    # 避免元数据里的 MSRV 承诺随依赖升级悄悄失效。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install declared MSRV toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.92.0
+
+      - name: Cache cargo registry & target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: msrv
+
+      - name: Check with declared MSRV
+        run: cargo check --all-targets --locked

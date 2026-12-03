@@ -44,6 +44,51 @@ pub fn stream_from_reqwest(resp: reqwest::Response) -> GatewayBody {
     StreamBody::new(stream).boxed()
 }
 
+/// Constant-time comparison for the control token (avoids timing side channels
+/// on the 128-bit secret; length is not considered secret).
+fn tokens_match(provided: &str, expected: &str) -> bool {
+    if provided.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in provided.as_bytes().iter().zip(expected.as_bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn authority_is_loopback(value: &str) -> bool {
+    let trimmed = value.trim();
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn origin_is_loopback(value: &str) -> bool {
+    reqwest::Url::parse(value)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1"))
+}
+
+/// The control API is only reachable from the loopback listener. Requiring a
+/// loopback `Host` and (when present) a loopback `Origin` blocks DNS-rebinding
+/// style pages on the open internet from driving the local control plane.
+fn control_request_is_local(headers: &hyper::HeaderMap) -> bool {
+    let host_ok = headers
+        .get(hyper::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(authority_is_loopback);
+    let origin_ok = match headers.get(hyper::header::ORIGIN) {
+        None => true,
+        Some(value) => value.to_str().ok().is_some_and(origin_is_loopback),
+    };
+    host_ok && origin_ok
+}
+
 /// 统一本地网关服务：
 /// - `CONNECT <host>:<port>`：白名单 GitHub 域名进入 TLS MITM 加速，非白名单域名直接 TCP 透传
 /// - `GET /ui`：内置单文件 Web 管理面板
@@ -71,10 +116,9 @@ impl GatewayServer {
         let docker = Arc::new(DockerGateway::new(Arc::clone(&scheduler))?);
         let env_mgr = Arc::new(EnvManager::new(listen_port));
         let traffic = Arc::new(TrafficLog::new());
-        let http_client = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(120))
-            .build()?;
+        // Stall timeout (60 s of no bytes), not a total deadline: a 1 GiB release
+        // asset legitimately takes longer than a couple of minutes to stream.
+        let http_client = crate::core::network::forwarding_client(Duration::from_secs(60))?;
         let ca_dir = default_app_data_dir().join("ca");
         let ca = LocalCaBundle::load_or_generate(&ca_dir)?;
         let tls_cache = Arc::new(TlsCertCache::new(ca));
@@ -190,12 +234,18 @@ impl GatewayServer {
         }
 
         if path == "/api/status" && method == Method::GET {
+            if !control_request_is_local(req.headers()) {
+                return json_response(
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({"error": "untrusted host or origin"}),
+                );
+            }
             let provided = req
                 .headers()
                 .get("x-dev-accel-token")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            if provided != self.api_token {
+            if !tokens_match(provided, &self.api_token) {
                 return json_response(
                     StatusCode::FORBIDDEN,
                     serde_json::json!({"error": "invalid token"}),
@@ -289,12 +339,18 @@ impl GatewayServer {
         &self,
         req: Request<hyper::body::Incoming>,
     ) -> Response<GatewayBody> {
+        if !control_request_is_local(req.headers()) {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({"error": "untrusted host or origin"}),
+            );
+        }
         let provided = req
             .headers()
             .get("x-dev-accel-token")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if provided != self.api_token {
+        if !tokens_match(provided, &self.api_token) {
             return json_response(
                 StatusCode::FORBIDDEN,
                 serde_json::json!({"error": "invalid token"}),
@@ -643,6 +699,26 @@ impl GatewayServer {
                         .try_forward(method, &mirror_url, headers, body_bytes.clone())
                         .await
                     {
+                        Ok(resp)
+                            if matches!(
+                                resp.status(),
+                                StatusCode::NOT_FOUND | StatusCode::GONE
+                            ) =>
+                        {
+                            // 资产确实不存在：这是权威结果，直接透传，
+                            // 不要把健康节点当成故障惩罚（否则会白白消耗容量）。
+                            self.traffic
+                                .push(
+                                    method.as_str(),
+                                    target_url,
+                                    &ranked.node.id,
+                                    true,
+                                    resp.status().as_u16(),
+                                    "mirror-authoritative-not-found",
+                                )
+                                .await;
+                            return resp;
+                        }
                         Ok(resp) if resp.status().is_client_error() => {
                             self.scheduler
                                 .report_failure(
@@ -900,7 +976,8 @@ mod tests {
                             service_fn(|request: Request<hyper::body::Incoming>| async move {
                                 assert!(!request.headers().contains_key("x-hop-secret"));
                                 let status = if request.uri().path().starts_with("/bad/") {
-                                    StatusCode::NOT_FOUND
+                                    // 403 属于"节点本身有问题"，应触发容灾；404 是权威结果，见下一条测试
+                                    StatusCode::FORBIDDEN
                                 } else {
                                     StatusCode::OK
                                 };
@@ -953,6 +1030,74 @@ mod tests {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(scheduler.select_candidates(cap, 2).await[0].node.id, "good");
+        fixture.abort();
+    }
+
+    #[tokio::test]
+    async fn mirror_404_is_authoritative_and_does_not_penalize_node() {
+        use crate::core::{
+            model::{MirrorNode, ProbeOutcome},
+            probe::Prober,
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let fixture = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(|_request: Request<hyper::body::Incoming>| async {
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(full_body(Bytes::new()))
+                                        .unwrap(),
+                                )
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        let cap = Capability::GithubRaw;
+        let scheduler = Arc::new(Scheduler::new(
+            vec![MirrorNode::new("only", format!("{base}/only"), "a", [cap])],
+            Prober::new(Duration::from_secs(1)).unwrap(),
+        ));
+        scheduler
+            .apply_probe_outcome(&ProbeOutcome {
+                node_id: "only".into(),
+                capability: cap,
+                ok: true,
+                latency_ms: 40,
+                throughput_bps: None,
+                status_code: Some(200),
+                reason: None,
+            })
+            .await;
+        let gateway = GatewayServer::new(scheduler.clone(), 0).unwrap();
+        let response = gateway
+            .route_and_forward_github(
+                &Method::GET,
+                "raw.githubusercontent.com",
+                "/missing",
+                "https://raw.githubusercontent.com/missing",
+                &hyper::HeaderMap::new(),
+                Bytes::new(),
+            )
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "404 is authoritative and must be passed through instead of failing over"
+        );
+        assert_eq!(
+            scheduler.select_candidates(cap, 1).await[0].node.id,
+            "only",
+            "a 404 response must not put a healthy mirror into cooldown"
+        );
         fixture.abort();
     }
 

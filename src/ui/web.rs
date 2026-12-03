@@ -664,7 +664,9 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       caBadge.className = 'badge ' + (env.ca_installed ? 'ok' : 'bad');
 
       document.getElementById('diag-winget').textContent = env.winget_downloader || '-';
-      document.getElementById('diag-pac').textContent = env.pac_url || '-';
+      document.getElementById('diag-pac').textContent = env.pac_url
+        ? env.pac_url + (env.pac_replaced ? '（已临时替换你原有的 PAC）' : '')
+        : '-';
       document.getElementById('diag-git').textContent = env.git_proxy || '-';
       document.getElementById('diag-log').textContent = env.log_path || '-';
       document.getElementById('diag-mirrors').textContent = env.mirrors_path || '-';
