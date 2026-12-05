@@ -40,17 +40,19 @@ python scripts/check-coverage.py dist/coverage.json
 | 检查 | 本地结果 |
 | --- | --- |
 | Rust 格式、Clippy（`-D warnings`） | 通过 |
-| Windows Rust 完整测试 | 118 项全部通过，0 ignore |
+| Windows Rust 完整测试 | 128 项全部通过，0 ignore |
 | jsdom DOM 测试 | 4 项全部通过，0 skipped |
 | Playwright 浏览器 E2E | 7 项全部通过；本地 Edge 158 独立无头配置 |
 | 覆盖率门槛自身的故障测试 | 4 项通过 |
 | `npm ci --ignore-scripts` | 通过 |
 | `npm audit --audit-level=high` | 通过，0 vulnerabilities |
-| Linux PID 身份 3 项测试 | 已接入 Ubuntu CI，未在当前 Windows 上执行 |
+| Linux PID 身份 3 项测试 | PR #13 首轮 Ubuntu CI 已通过；不在 Windows 上编译执行 |
 
 本机没有 Go SDK，Go CLI 持久化用例使用隔离的 Node 测试替身；CI 已配置安装真实 Go 并设置
 `DEV_ACCEL_REQUIRE_GO=1`，不允许偷偷退回替身。npm 和 pip 配置测试使用本地真实工具及临时文件。
-没有推送或触发新的远程 CI，也没有为测试安装 WSL。
+未为测试安装 WSL。PR #13 首轮远程 CI 的四个平台 Rust 测试、MSRV、固定 Chromium
+浏览器 E2E 与安全检查已通过；覆盖率门禁未通过，详细情况见下节。补测后的新提交仍需
+重新通过 PR 检查，不能把首轮结果当作新提交的验收。
 
 ## 覆盖率和门槛
 
@@ -58,8 +60,8 @@ python scripts/check-coverage.py dist/coverage.json
 
 | 范围 | 行覆盖率 | 区域覆盖率 |
 | --- | ---: | ---: |
-| 全部已编译 Rust 实现 | 72.45% | 69.13% |
-| 关键转发与恢复文件集合 | 88.07% | 83.88% |
+| 全部已编译 Rust 实现 | 73.75% | 70.80% |
+| 关键转发与恢复文件集合 | 89.77% | 86.11% |
 
 全局门槛：行 ≥70%、区域 ≥65%；关键集合：行 ≥80%、区域 ≥75%，且其中每个文件行 ≥70%。
 范围在 `scripts/check-coverage.py` 显式列出；缺失关键文件也会失败。
@@ -71,7 +73,25 @@ python scripts/check-coverage.py dist/coverage.json
 此 Windows 基线不能外推为 Linux/macOS 覆盖率。
 
 CI 新增独立 Windows coverage job、JSON/HTML artifact 与门槛，浏览器 job 运行 Playwright。
-本地报告位于 `dist/coverage-windows.json`、`dist/coverage-summary.json`、`dist/coverage-html/html/`。
+初始本地报告位于 `dist/coverage-windows.json`、`dist/coverage-summary.json`、
+`dist/coverage-html/html/`；补测后的本地 JSON 为 `dist/coverage-pr13-fixed.json`、
+`dist/coverage-pr13-fixed-summary.json`。
+
+### 首轮 CI 暴露的覆盖缺口
+
+2026-12-05，PR #13 的 coverage job 使用 Rust 1.100.1，而初始本地基线使用 Rust 1.99.1；
+官方报告的区域计数不同，不能直接移用本地百分比。首轮 CI 全局行覆盖率 71.25%、
+区域覆盖率 64.66%，关键集合行 86.24%、区域 80.35%；仅全局区域未达到 65% 门槛。
+
+保持门槛和排除规则不变，新增 10 项针对真实未覆盖路径的测试：
+
+- runtime 的 URL/端口/凭据约束，缺失或空 legacy token 不发送网络请求。
+- 非成功状态、错误实例 JSON 结构、损坏或超限响应、不可达端点与响应体停滞。
+- runtime 持久化往返、legacy 格式兼容、路径错误不覆盖文件、应用目录优先级。
+- 使用 Hyper loopback fixture 实际驱动能力测速、零并发归一化、状态回显与冷却，
+  候选池热更新后旧节点不再出现；直连 Raw 测速失败或失效后不展示过时延迟。
+
+新增测试不修改系统证书/PAC/注册表，也不使用公网测速填充覆盖率。
 
 ## 问题到用例的对应关系
 
