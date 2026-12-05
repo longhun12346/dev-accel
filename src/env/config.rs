@@ -47,6 +47,19 @@ pub fn default_remote_cache_path() -> PathBuf {
 }
 
 impl UserConfig {
+    pub fn load_for_update(path: &Path) -> Result<Self> {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default())
+            }
+            Err(error) => return Err(error.into()),
+        };
+        serde_json::from_str(&raw).map_err(|_| {
+            anyhow::anyhow!("用户偏好配置无法解析，保留原文件；请修复 config.json 后重试")
+        })
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
         if !path.exists() {
             return Self::default();
@@ -132,7 +145,7 @@ fn sanitize_nodes(nodes: Vec<MirrorNode>, require_public: bool) -> Vec<MirrorNod
         .filter(|node| match validate_mirror_node(node, require_public) {
             Ok(()) => true,
             Err(err) => {
-                warn!(node = %node.id, url = %node.base_url, error = %err, "dropping invalid mirror node");
+                warn!(node = %node.id, url = %crate::gateway::traffic::redact_target(&node.base_url), error = %err, "dropping invalid mirror node");
                 false
             }
         })
@@ -158,8 +171,7 @@ fn validate_mirror_node(node: &MirrorNode, require_public: bool) -> Result<()> {
         !node.capabilities.is_empty(),
         "mirror declares no capability"
     );
-    let url = reqwest::Url::parse(&node.base_url)
-        .with_context(|| format!("invalid mirror base_url: {}", node.base_url))?;
+    let url = reqwest::Url::parse(&node.base_url).context("invalid mirror base_url")?;
     ensure!(
         url.query().is_none(),
         "mirror base_url must not carry a query"
@@ -214,6 +226,18 @@ pub async fn fetch_remote_mirrors(
     // 远程清单是"不可信输入"：限制大小、校验每个节点的 URL 与字段，
     // 并使用带 DNS / 重定向校验的客户端，避免被清单指向内网地址。
     let client = crate::core::network::forwarding_client(Duration::from_secs(10))?;
+    fetch_remote_mirrors_with_client(remote_url, fallback_prefixes, &client).await
+}
+
+async fn fetch_remote_mirrors_with_client(
+    remote_url: &str,
+    fallback_prefixes: &[String],
+    client: &crate::core::network::ForwardingClient,
+) -> Result<Vec<MirrorNode>> {
+    crate::core::network::validate(
+        &reqwest::Url::parse(remote_url).map_err(|_| anyhow::anyhow!("invalid remote list URL"))?,
+        None,
+    )?;
 
     let mut urls = vec![remote_url.to_string()];
     let public_github_source = reqwest::Url::parse(remote_url).ok().is_some_and(|url| {
@@ -236,33 +260,41 @@ pub async fn fetch_remote_mirrors(
 
     let mut last_error = None;
     for url in urls {
-        let resp = match client.get(&url).send().await {
+        let safe_url = crate::gateway::traffic::redact_target(&url);
+        let request = match client.get(&url, true) {
+            Ok(request) => request.timeout(Duration::from_secs(10)),
+            Err(_) => {
+                last_error = Some("blocked list URL".into());
+                continue;
+            }
+        };
+        let resp = match request.send().await {
             Ok(resp) if resp.status().is_success() => resp,
             Ok(resp) => {
-                last_error = Some(format!("{url}: HTTP {}", resp.status()));
+                last_error = Some(format!("{safe_url}: HTTP {}", resp.status()));
                 continue;
             }
             Err(err) => {
-                last_error = Some(format!("{url}: {err}"));
+                last_error = Some(format!("{safe_url}: {}", err.without_url()));
                 continue;
             }
         };
         let body = match crate::core::network::bounded_bytes(resp, MAX_REMOTE_MIRRORS_BYTES).await {
             Ok(body) => body,
             Err(err) => {
-                last_error = Some(format!("{url}: {err}"));
+                last_error = Some(format!("{safe_url}: list body read/limit failure ({err})"));
                 continue;
             }
         };
         let nodes: Vec<MirrorNode> = match serde_json::from_slice(&body) {
             Ok(nodes) => nodes,
             Err(err) => {
-                last_error = Some(format!("{url}: invalid JSON ({err})"));
+                last_error = Some(format!("{safe_url}: invalid JSON ({err})"));
                 continue;
             }
         };
         if let Err(err) = validate_remote_mirror_list(&nodes) {
-            last_error = Some(format!("{url}: invalid mirror list ({err:#})"));
+            last_error = Some(format!("{safe_url}: invalid mirror list ({err:#})"));
             continue;
         }
         let cache_path = default_remote_cache_path();
@@ -318,115 +350,5 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn remote_list_rejects_local_and_plain_http_nodes() {
-        let cap = crate::core::model::Capability::GithubRaw;
-        let local = MirrorNode::new("local", "http://127.0.0.1:8080", "g", [cap]);
-        assert!(validate_remote_mirror_list(&[local]).is_err());
-
-        let plain = MirrorNode::new("plain", "http://mirror.example.com/", "g", [cap]);
-        assert!(validate_remote_mirror_list(&[plain]).is_err());
-
-        let good = MirrorNode::new("good", "https://mirror.example.com/", "g", [cap]);
-        assert!(validate_remote_mirror_list(&[good]).is_ok());
-    }
-
-    #[test]
-    fn local_mirror_config_may_be_private_but_remote_may_not() {
-        let cap = crate::core::model::Capability::GithubRaw;
-        let local = MirrorNode::new("local", "http://127.0.0.1:8080", "g", [cap]);
-        // 用户本地显式配置：允许自建/内网镜像
-        assert!(validate_mirror_node(&local, false).is_ok());
-        // 远程清单：拒绝
-        assert!(validate_mirror_node(&local, true).is_err());
-    }
-
-    #[test]
-    fn corrupt_config_is_moved_aside_instead_of_overwritten() {
-        let path =
-            std::env::temp_dir().join(format!("dev_accel_bad_cfg_{}.json", std::process::id()));
-        std::fs::write(&path, "{ not json").unwrap();
-        let cfg = UserConfig::load_or_default(&path);
-        assert!(!cfg.github_accel);
-        assert!(!path.exists(), "corrupt config must be renamed away");
-        let backups: Vec<_> = std::fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name().to_string_lossy().starts_with(&format!(
-                    "dev_accel_bad_cfg_{}.json.corrupt-",
-                    std::process::id()
-                ))
-            })
-            .collect();
-        assert_eq!(backups.len(), 1, "exactly one backup should be written");
-        let _ = std::fs::remove_file(backups[0].path());
-    }
-
-    #[test]
-    fn test_user_config_roundtrip() {
-        let tmp = std::env::temp_dir().join(format!("dev_accel_cfg_{}.json", std::process::id()));
-        let mut cfg = UserConfig {
-            github_accel: true,
-            git_accel: true,
-            enabled_ecosystems: HashSet::new(),
-            public_git_repositories: HashSet::new(),
-            remote_mirrors_url: Some("https://example.com/mirrors.json".into()),
-        };
-        cfg.enabled_ecosystems.insert("npm".into());
-        cfg.save_to(&tmp).unwrap();
-
-        let loaded = UserConfig::load_or_default(&tmp);
-        assert!(loaded.github_accel);
-        assert!(loaded.git_accel);
-        assert!(loaded.enabled_ecosystems.contains("npm"));
-
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn test_merge_node_layers_priority_and_dedup() {
-        use crate::core::model::Capability;
-        let custom = vec![MirrorNode::new(
-            "n1",
-            "https://custom-n1/",
-            "custom",
-            [Capability::GithubRelease],
-        )];
-        let cached = vec![
-            MirrorNode::new(
-                "n1",
-                "https://cached-n1/",
-                "cached",
-                [Capability::GithubRelease],
-            ),
-            MirrorNode::new("n2", "https://cached-n2/", "cached", [Capability::GitClone]),
-        ];
-        let builtins = vec![
-            MirrorNode::new(
-                "n2",
-                "https://builtin-n2/",
-                "builtin",
-                [Capability::GitClone],
-            ),
-            MirrorNode::new(
-                "n3",
-                "https://builtin-n3/",
-                "builtin",
-                [Capability::DockerRegistry],
-            ),
-        ];
-
-        let merged = merge_node_layers(custom, cached, builtins);
-        assert_eq!(merged.len(), 3);
-        assert_eq!(merged[0].id, "n1");
-        assert_eq!(merged[0].base_url, "https://custom-n1/");
-        assert_eq!(merged[1].id, "n2");
-        assert_eq!(merged[1].base_url, "https://cached-n2/");
-        assert_eq!(merged[2].id, "n3");
-        assert_eq!(merged[2].base_url, "https://builtin-n3/");
-    }
-}
+#[path = "config_tests.rs"]
+mod tests;

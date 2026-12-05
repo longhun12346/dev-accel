@@ -11,27 +11,32 @@ const PROBE_GIT_REFS_URL: &str =
 const DOCKER_UA: &str = "docker/27.3.1 go/go1.22.7 git-commit/41ca978 kernel/5.15.153.1-microsoft-standard-WSL2 os/linux arch/amd64";
 
 pub struct Prober {
-    client: Client,
+    client: super::network::ForwardingClient,
     no_redirect_client: Client,
+    timeout: Duration,
 }
 
 impl Prober {
     pub fn new(timeout: Duration) -> anyhow::Result<Self> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(timeout)
-            .user_agent("dev-accel/0.1")
-            .build()?;
+        let client = super::network::forwarding_client(timeout)?;
 
         let no_redirect_client = super::network::client(timeout, None, false)?;
 
         Ok(Self {
             client,
             no_redirect_client,
+            timeout,
         })
     }
 
     pub async fn probe(&self, node: &MirrorNode, cap: Capability) -> ProbeOutcome {
+        let started = Instant::now();
+        tokio::time::timeout(self.timeout, self.probe_inner(node, cap))
+            .await
+            .unwrap_or_else(|_| fail(&node.id, cap, started, None, "timeout"))
+    }
+
+    async fn probe_inner(&self, node: &MirrorNode, cap: Capability) -> ProbeOutcome {
         match cap {
             Capability::GithubRelease => {
                 self.probe_github_release(&node.id, &node.build_github_url(PROBE_RELEASE_URL))
@@ -61,9 +66,21 @@ impl Prober {
     /// 探活 GitHub Release：通过 256KB Range 请求同时校验 PE 文件头 (`MZ`) 与真实下载吞吐速率
     async fn probe_github_release(&self, id: &str, url: &str) -> ProbeOutcome {
         let t0 = Instant::now();
-        match self
-            .client
-            .get(url)
+        let request = match self.client.get(url, true) {
+            Ok(request) => request,
+            Err(_) => {
+                return fail(
+                    id,
+                    Capability::GithubRelease,
+                    t0,
+                    None,
+                    "blocked-upstream-url",
+                )
+            }
+        };
+        match request
+            .timeout(self.timeout)
+            .header(reqwest::header::USER_AGENT, "dev-accel/0.1")
             .header(reqwest::header::RANGE, PROBE_RELEASE_RANGE)
             .send()
             .await
@@ -129,7 +146,11 @@ impl Prober {
     /// 探活 GitHub Raw：校验 README 真实内容
     async fn probe_github_raw(&self, id: &str, url: &str) -> ProbeOutcome {
         let t0 = Instant::now();
-        match self.client.get(url).send().await {
+        let request = match self.client.get(url, true) {
+            Ok(request) => request,
+            Err(_) => return fail(id, Capability::GithubRaw, t0, None, "blocked-upstream-url"),
+        };
+        match request.timeout(self.timeout).send().await {
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if code == 429 {
@@ -150,8 +171,9 @@ impl Prober {
                         format!("http-{code}"),
                     );
                 }
-                match resp.text().await {
-                    Ok(text) => {
+                match super::network::bounded_bytes(resp, 64 * 1024).await {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes);
                         if text.trim() == "Hello World!" {
                             ProbeOutcome {
                                 node_id: id.to_string(),
@@ -172,12 +194,12 @@ impl Prober {
                             )
                         }
                     }
-                    Err(e) => fail(
+                    Err(_) => fail(
                         id,
                         Capability::GithubRaw,
                         t0,
                         Some(code),
-                        format!("body-err: {}", e.without_url()),
+                        "body-read-or-limit",
                     ),
                 }
             }
@@ -188,7 +210,11 @@ impl Prober {
     /// 探活 Git Clone：校验 `info/refs?service=git-upload-pack` 协议头与 pkt-line 首行
     async fn probe_git_clone(&self, id: &str, url: &str) -> ProbeOutcome {
         let t0 = Instant::now();
-        match self.client.get(url).send().await {
+        let request = match self.client.get(url, true) {
+            Ok(request) => request,
+            Err(_) => return fail(id, Capability::GitClone, t0, None, "blocked-upstream-url"),
+        };
+        match request.timeout(self.timeout).send().await {
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if code == 429 {
@@ -208,7 +234,7 @@ impl Prober {
                     .get(reqwest::header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|ct| ct.contains("x-git-upload-pack-advertisement"));
-                match resp.bytes().await {
+                match super::network::bounded_bytes(resp, 256 * 1024).await {
                     Ok(bytes) => {
                         let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(64)]);
                         if ct_ok && prefix.contains("# service=git-upload-pack") {
@@ -225,12 +251,12 @@ impl Prober {
                             fail(id, Capability::GitClone, t0, Some(code), "invalid-git-refs")
                         }
                     }
-                    Err(e) => fail(
+                    Err(_) => fail(
                         id,
                         Capability::GitClone,
                         t0,
                         Some(code),
-                        format!("body-err: {}", e.without_url()),
+                        "body-read-or-limit",
                     ),
                 }
             }
@@ -258,6 +284,7 @@ impl Prober {
         let v2_resp = match self
             .no_redirect_client
             .get(format!("{base}/v2/"))
+            .timeout(self.timeout)
             .header("User-Agent", DOCKER_UA)
             .send()
             .await
@@ -310,6 +337,7 @@ impl Prober {
         };
         let mut req = client
             .get(&manifest_url)
+            .timeout(self.timeout)
             .header("User-Agent", DOCKER_UA)
             .header("Accept", accept);
 
@@ -439,3 +467,7 @@ fn short_err(e: &reqwest::Error) -> String {
         "request-err".to_string()
     }
 }
+
+#[cfg(test)]
+#[path = "probe_regression_tests.rs"]
+mod regression_tests;

@@ -14,7 +14,7 @@ use crate::env::watchdog::{default_state_path, restore_entry, restore_snapshot};
 use crate::logging::default_log_path;
 use anyhow::Result;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 
@@ -56,6 +56,7 @@ pub struct EnvStatusView {
 pub struct EnvManager {
     port: u16,
     snapshot: Mutex<EnvStateSnapshot>,
+    changed_ecosystems: Mutex<HashSet<String>>,
     sys_cache: RwLock<Option<CachedSystemProbe>>,
 }
 
@@ -92,6 +93,7 @@ impl EnvManager {
                 pid_start: crate::env::watchdog::process_start_time(std::process::id()),
                 entries: Vec::new(),
             }),
+            changed_ecosystems: Mutex::new(HashSet::new()),
             sys_cache: RwLock::new(None),
         }
     }
@@ -212,9 +214,9 @@ impl EnvManager {
             git_accel_enabled,
             docker_mirror_url: format!("http://127.0.0.1:{}", self.port),
             winget_downloader,
-            pac_url,
+            pac_url: crate::gateway::traffic::redact_target(&pac_url),
             pac_replaced,
-            git_proxy,
+            git_proxy: crate::gateway::traffic::redact_target(&git_proxy),
             log_path: default_log_path().display().to_string(),
             mirrors_path: default_mirrors_path().display().to_string(),
             takeover_count: snap.entries.len(),
@@ -255,7 +257,7 @@ impl EnvManager {
 
     fn update_user_config<F: FnOnce(&mut UserConfig)>(&self, f: F) -> Result<()> {
         let path = default_config_path();
-        let mut cfg = UserConfig::load_or_default(&path);
+        let mut cfg = UserConfig::load_for_update(&path)?;
         f(&mut cfg);
         cfg.save_to(&path)
     }
@@ -282,6 +284,7 @@ impl EnvManager {
             anyhow::bail!("请先安装受限本地根证书，再开启 GitHub 下载加速");
         }
         let mut snap = self.snapshot.lock().await;
+        let existing: HashSet<_> = snap.entries.iter().map(|entry| entry.key.clone()).collect();
         if enabled {
             platform::apply_github(&mut snap, self.port)?;
             if existing_pac_replaced(&snap.entries) {
@@ -290,9 +293,19 @@ impl EnvManager {
                 );
             }
         } else {
+            self.update_user_config(|c| c.github_accel = false)?;
             snap.restore_selected(&default_state_path(), platform::github_key, restore_entry)?;
+            self.invalidate_sys_cache().await;
+            return Ok(());
         }
-        self.update_user_config(|c| c.github_accel = enabled)?;
+        if let Err(error) = self.update_user_config(|c| c.github_accel = true) {
+            snap.restore_selected(
+                &default_state_path(),
+                |key| platform::github_key(key) && !existing.contains(key),
+                restore_entry,
+            )?;
+            return Err(error);
+        }
         self.invalidate_sys_cache().await;
         Ok(())
     }
@@ -303,6 +316,7 @@ impl EnvManager {
             anyhow::bail!("请先安装受限本地根证书，再开启 Git Clone 加速（避免 Git TLS 校验失败）");
         }
         let mut snap = self.snapshot.lock().await;
+        let existing: HashSet<_> = snap.entries.iter().map(|entry| entry.key.clone()).collect();
         if enabled {
             let ca_path = default_app_data_dir().join("ca/root-ca.crt");
             platform::apply_git(
@@ -311,9 +325,19 @@ impl EnvManager {
                 &ca_path,
             )?;
         } else {
+            self.update_user_config(|c| c.git_accel = false)?;
             snap.restore_selected(&default_state_path(), platform::git_key, restore_entry)?;
+            self.invalidate_sys_cache().await;
+            return Ok(());
         }
-        self.update_user_config(|c| c.git_accel = enabled)?;
+        if let Err(error) = self.update_user_config(|c| c.git_accel = true) {
+            snap.restore_selected(
+                &default_state_path(),
+                |key| platform::git_key(key) && !existing.contains(key),
+                restore_entry,
+            )?;
+            return Err(error);
+        }
         self.invalidate_sys_cache().await;
         Ok(())
     }
@@ -350,11 +374,16 @@ impl EnvManager {
         // Re-check under the same lock as user toggles/restore-all. A stale
         // startup probe must never undo a user's freshly disabled preference.
         if saved_only
-            && !UserConfig::load_or_default(&default_config_path())
-                .enabled_ecosystems
-                .contains(eco_id)
+            && (self.changed_ecosystems.lock().await.contains(eco_id)
+                || !UserConfig::load_or_default(&default_config_path())
+                    .enabled_ecosystems
+                    .contains(eco_id))
         {
             return Ok(());
+        }
+        if !saved_only {
+            self.changed_ecosystems.lock().await.insert(eco_id.into());
+            UserConfig::load_for_update(&default_config_path())?;
         }
 
         let keys_for_eco: &[&str] = match eco_id {
@@ -369,13 +398,12 @@ impl EnvManager {
             _ => anyhow::bail!("不支持的生态标识: {eco_id}"),
         };
 
+        let existing: HashSet<_> = snap.entries.iter().map(|e| e.key.clone()).collect();
         if enabled {
             let url = mirror_url
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("暂无可用镜像地址，请等待测速完成"))?;
 
-            let existing: std::collections::HashSet<_> =
-                snap.entries.iter().map(|e| e.key.clone()).collect();
             let result: Result<()> = (|| {
                 match eco_id {
                     "npm" => takeover_tool(&mut snap, "npm:registry", url)?,
@@ -404,20 +432,28 @@ impl EnvManager {
                 return Err(error);
             }
         } else {
+            if !saved_only {
+                self.update_user_config(|c| {
+                    c.enabled_ecosystems.remove(eco_id);
+                })?;
+            }
             snap.restore_selected(
                 &default_state_path(),
                 |k| keys_for_eco.contains(&k),
                 restore_entry,
             )?;
         }
-        if !saved_only {
-            self.update_user_config(|c| {
-                if enabled {
-                    c.enabled_ecosystems.insert(eco_id.to_string());
-                } else {
-                    c.enabled_ecosystems.remove(eco_id);
-                }
-            })?;
+        if !saved_only && enabled {
+            if let Err(error) = self.update_user_config(|c| {
+                c.enabled_ecosystems.insert(eco_id.to_string());
+            }) {
+                snap.restore_selected(
+                    &default_state_path(),
+                    |key| keys_for_eco.contains(&key) && !existing.contains(key),
+                    restore_entry,
+                )?;
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -425,14 +461,18 @@ impl EnvManager {
     /// 安全还原所有由本程序接管的外部配置并清理 `state.json`
     pub async fn restore_all(&self) -> Result<()> {
         let mut snap = self.snapshot.lock().await;
-        restore_snapshot(&mut snap, &default_state_path())?;
-        self.update_user_config(|c| {
+        self.changed_ecosystems
+            .lock()
+            .await
+            .extend(["npm", "pypi", "go", "hf", "rustup"].map(str::to_owned));
+        let preferences = self.update_user_config(|c| {
             c.github_accel = false;
             c.git_accel = false;
             c.enabled_ecosystems.clear();
-        })?;
+        });
+        let restoration = restore_snapshot(&mut snap, &default_state_path());
         self.invalidate_sys_cache().await;
-        Ok(())
+        restoration.and(preferences)
     }
 
     pub async fn restore_on_exit(&self) -> Result<()> {

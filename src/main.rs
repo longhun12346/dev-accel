@@ -12,7 +12,7 @@ use dev_accel::env::doctor::run_doctor;
 use dev_accel::env::runtime::{default_runtime_path, open_in_browser, RuntimeInfo};
 use dev_accel::env::state::EnvStateSnapshot;
 use dev_accel::env::watchdog::{
-    default_state_path, is_process_alive, lock_recovery, restore_snapshot, run_watchdog_loop,
+    default_state_path, lock_recovery, restore_snapshot, run_watchdog_loop_with_start,
     spawn_watchdog,
 };
 use dev_accel::gateway::server::GatewayServer;
@@ -72,6 +72,8 @@ enum Commands {
         pid: u32,
         #[arg(long)]
         state: Option<PathBuf>,
+        #[arg(long)]
+        pid_start: Option<u64>,
     },
 }
 
@@ -118,7 +120,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
             let info = RuntimeInfo::load_from(&default_runtime_path())?
                 .ok_or_else(|| anyhow::anyhow!("网关尚未运行，请先启动 dev-accel serve"))?;
             anyhow::ensure!(
-                is_process_alive(info.pid),
+                info.is_running().await?,
                 "网关已停止，请先启动 dev-accel serve"
             );
             open::that_detached(&info.ui_url)
@@ -131,7 +133,10 @@ async fn run_cli(cli: Cli) -> Result<()> {
             match EnvStateSnapshot::load_from(&path)? {
                 Some(mut snap) => {
                     anyhow::ensure!(
-                        !is_process_alive(snap.pid),
+                        !dev_accel::env::watchdog::is_process_alive_with_start(
+                            snap.pid,
+                            snap.pid_start
+                        ),
                         "网关仍在运行，请从面板还原配置"
                     );
                     restore_snapshot(&mut snap, &path)?;
@@ -140,9 +145,13 @@ async fn run_cli(cli: Cli) -> Result<()> {
                 None => println!("未发现遗留状态快照 ({})，无需还原。", path.display()),
             }
         }
-        Some(Commands::Watchdog { pid, state }) => {
+        Some(Commands::Watchdog {
+            pid,
+            state,
+            pid_start,
+        }) => {
             let path = state.unwrap_or_else(default_state_path);
-            run_watchdog_loop(pid, &path)?;
+            run_watchdog_loop_with_start(pid, pid_start, &path)?;
         }
         None => {
             // 无参数双击运行：直接启动常驻本地网关与系统托盘
@@ -155,19 +164,37 @@ async fn run_cli(cli: Cli) -> Result<()> {
 async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
     // 1. 单实例检测：若已有存活实例，直接唤起其 Web 面板并退出
     let state_path = default_state_path();
-    let recovery_lock = lock_recovery(&state_path)?;
     let runtime_path = default_runtime_path();
+    let _instance_guard = dev_accel::env::runtime::try_lock_instance()?;
+    if _instance_guard.is_none() {
+        if let Some(info) = RuntimeInfo::load_from(&runtime_path)? {
+            if info.is_running().await? {
+                if !silent && !no_tray {
+                    open_in_browser(&info.ui_url);
+                }
+                println!("dev-accel 已在运行 (pid={})", info.pid);
+                return Ok(());
+            }
+        }
+        anyhow::bail!("现有实例仍持有运行锁，可能正在启动或退出，请稍后重试");
+    }
+    let recovery_lock = lock_recovery(&state_path)?;
     if let Ok(Some(rt)) = RuntimeInfo::load_from(&runtime_path) {
-        if rt.pid != std::process::id() && is_process_alive(rt.pid) {
+        if rt.pid != std::process::id() && rt.is_running().await? {
             println!("dev-accel 已在运行 (pid={})，正在打开控制台", rt.pid);
-            open_in_browser(&rt.ui_url);
+            if !silent && !no_tray {
+                open_in_browser(&rt.ui_url);
+            }
             return Ok(());
         }
     }
 
     // 2. 启动前清理异常断电遗留的旧状态快照
     if let Some(mut stale) = EnvStateSnapshot::load_from(&state_path)? {
-        anyhow::ensure!(!is_process_alive(stale.pid), "现有网关仍持有配置快照");
+        anyhow::ensure!(
+            !dev_accel::env::watchdog::is_process_alive_with_start(stale.pid, stale.pid_start),
+            "现有网关仍持有配置快照"
+        );
         warn!(
             stale_pid = stale.pid,
             "found stale state snapshot, restoring"
@@ -193,6 +220,8 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
         pid,
         port,
         ui_url: ui_url.clone(),
+        pid_start: dev_accel::env::watchdog::process_start_time(pid),
+        instance_id: Some(server.instance_id()),
     }
     .save_to(&runtime_path)?;
     spawn_watchdog(pid, &state_path)?;

@@ -1,0 +1,16 @@
+{
+  "name": "dev-accel-dashboard-tests",
+  "private": true,
+  "description": "DOM regression tests for the embedded dashboard; not a production frontend build.",
+  "scripts": {
+    "test": "node --test tests/web/dashboard.test.cjs",
+    "test:e2e": "playwright test"
+  },
+  "engines": {
+    "node": "^24.15.0 || >=26"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "jsdom": "31.0.1"
+  }
+}

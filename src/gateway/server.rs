@@ -21,6 +21,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rand::Rng;
+#[cfg(test)]
 use reqwest::Client;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -31,6 +32,8 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 pub type GatewayBody = BoxBody<Bytes, std::io::Error>;
+#[derive(Clone)]
+struct ForwardedVia(String);
 
 pub fn full_body(bytes: Bytes) -> GatewayBody {
     Full::new(bytes).map_err(|never| match never {}).boxed()
@@ -40,21 +43,15 @@ pub fn stream_from_reqwest(resp: reqwest::Response) -> GatewayBody {
     let stream = resp
         .bytes_stream()
         .map_ok(Frame::data)
-        .map_err(std::io::Error::other);
+        .map_err(|error| std::io::Error::other(error.without_url()));
     StreamBody::new(stream).boxed()
 }
 
 /// Constant-time comparison for the control token (avoids timing side channels
 /// on the 128-bit secret; length is not considered secret).
 fn tokens_match(provided: &str, expected: &str) -> bool {
-    if provided.len() != expected.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in provided.as_bytes().iter().zip(expected.as_bytes()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    use subtle::ConstantTimeEq;
+    bool::from(provided.as_bytes().ct_eq(expected.as_bytes()))
 }
 
 fn authority_is_loopback(value: &str) -> bool {
@@ -103,7 +100,7 @@ pub struct GatewayServer {
     docker: Arc<DockerGateway>,
     env_mgr: Arc<EnvManager>,
     traffic: Arc<TrafficLog>,
-    http_client: Client,
+    http_client: crate::core::network::ForwardingClient,
     tls_cache: Arc<TlsCertCache>,
     listen_port: u16,
     api_token: String,
@@ -151,6 +148,14 @@ impl GatewayServer {
 
     pub fn api_token(&self) -> &str {
         &self.api_token
+    }
+
+    pub fn instance_id(&self) -> String {
+        let hash = ring::digest::digest(&ring::digest::SHA256, self.api_token.as_bytes());
+        hash.as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     /// Explicit trusted configuration, never accepted from request headers.
@@ -271,7 +276,12 @@ impl GatewayServer {
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/json")
-                .body(full_body(Bytes::from_static(br#"{"status":"ok"}"#)))
+                .body(full_body(Bytes::from(
+                    serde_json::json!({
+                        "status": "ok", "instance_id": self.instance_id()
+                    })
+                    .to_string(),
+                )))
                 .unwrap();
         }
 
@@ -376,28 +386,7 @@ impl GatewayServer {
                 Ok(())
             }
             "/api/verify" => {
-                // 发送一条真实测试请求验证当前加速链路并写入实时日志
-                let test_url =
-                    "https://raw.githubusercontent.com/octocat/Hello-World/master/README";
-                let headers = hyper::HeaderMap::new();
-                let resp = self
-                    .route_and_forward_github(
-                        &Method::GET,
-                        "raw.githubusercontent.com",
-                        "/octocat/Hello-World/master/README",
-                        test_url,
-                        &headers,
-                        Bytes::new(),
-                    )
-                    .await;
-                if resp.status().is_success() {
-                    Ok(())
-                } else {
-                    Err(anyhow::anyhow!(
-                        "验证请求返回 HTTP {}",
-                        resp.status().as_u16()
-                    ))
-                }
+                return self.handle_verify_api().await;
             }
             "/api/ca/install" => self.env_mgr.install_ca().await,
             "/api/ca/uninstall" => match self.env_mgr.restore_all().await {
@@ -488,6 +477,57 @@ impl GatewayServer {
                 serde_json::json!({"error": e.to_string()}),
             ),
         }
+    }
+
+    async fn handle_verify_api(&self) -> Response<GatewayBody> {
+        let target = "https://raw.githubusercontent.com/octocat/Hello-World/master/README";
+        let response = self
+            .route_and_forward_github(
+                &Method::GET,
+                "raw.githubusercontent.com",
+                "/octocat/Hello-World/master/README",
+                target,
+                &hyper::HeaderMap::new(),
+                Bytes::new(),
+            )
+            .await;
+        let status = response.status();
+        let via = response
+            .extensions()
+            .get::<ForwardedVia>()
+            .map(|route| route.0.clone())
+            .unwrap_or_else(|| "DIRECT".into());
+        let body = tokio::time::timeout(
+            Duration::from_secs(10),
+            Limited::new(response.into_body(), 64 * 1024).collect(),
+        )
+        .await;
+        let valid = status.is_success()
+            && body.is_ok_and(|body| {
+                body.is_ok_and(|body| {
+                    String::from_utf8_lossy(&body.to_bytes()).trim() == "Hello World!"
+                })
+            });
+        if !valid {
+            self.traffic
+                .push("GET", target, &via, false, 502, "verification-body-invalid")
+                .await;
+            return json_response(
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({"error":"验证未收到完整、匹配的上游内容"}),
+            );
+        }
+        json_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok":true, "verification":{"via":via,"status":status.as_u16()}
+            }),
+        )
+    }
+
+    fn routed(mut response: Response<GatewayBody>, via: &str) -> Response<GatewayBody> {
+        response.extensions_mut().insert(ForwardedVia(via.into()));
+        response
     }
 
     /// 处理 HTTPS `CONNECT host:port` 代理请求：
@@ -683,7 +723,7 @@ impl GatewayServer {
                                     "direct-fast-enough",
                                 )
                                 .await;
-                            return resp;
+                            return Self::routed(resp, "DIRECT");
                         }
                         Err((_, reason)) => {
                             self.scheduler.mark_direct_unavailable(cap).await;
@@ -705,19 +745,10 @@ impl GatewayServer {
                                 StatusCode::NOT_FOUND | StatusCode::GONE
                             ) =>
                         {
-                            // 资产确实不存在：这是权威结果，直接透传，
-                            // 不要把健康节点当成故障惩罚（否则会白白消耗容量）。
-                            self.traffic
-                                .push(
-                                    method.as_str(),
-                                    target_url,
-                                    &ranked.node.id,
-                                    true,
-                                    resp.status().as_u16(),
-                                    "mirror-authoritative-not-found",
-                                )
-                                .await;
-                            return resp;
+                            // A community cache miss is not an authoritative
+                            // origin result. Try the next source without
+                            // cooling a node which may serve other assets.
+                            continue;
                         }
                         Ok(resp) if resp.status().is_client_error() => {
                             self.scheduler
@@ -740,7 +771,7 @@ impl GatewayServer {
                                     cap.as_str(),
                                 )
                                 .await;
-                            return resp;
+                            return Self::routed(resp, &ranked.node.id);
                         }
                         Err((status, reason)) => {
                             warn!(node = %ranked.node.id, cap = cap.as_str(), reason = %reason, "github mirror failed, failing over");
@@ -833,9 +864,24 @@ impl GatewayServer {
         req_headers: &hyper::HeaderMap,
         body: impl Into<reqwest::Body>,
     ) -> Result<Response<GatewayBody>, (Option<u16>, String)> {
+        self.send_forward(method, url, req_headers, body, true)
+            .await
+    }
+
+    async fn send_forward(
+        &self,
+        method: &Method,
+        url: &str,
+        req_headers: &hyper::HeaderMap,
+        body: impl Into<reqwest::Body>,
+        download: bool,
+    ) -> Result<Response<GatewayBody>, (Option<u16>, String)> {
         let req_method =
             reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
-        let mut builder = self.http_client.request(req_method, url);
+        let mut builder = self
+            .http_client
+            .request(req_method, url, download)
+            .map_err(|_| (None, "blocked upstream request".into()))?;
 
         let clean_headers = crate::gateway::headers::end_to_end(req_headers);
         for (k, v) in &clean_headers {
@@ -849,25 +895,28 @@ impl GatewayServer {
             .map_err(|e| (None, format!("send-err: {}", e.without_url())))?;
 
         let status = resp.status();
-        if status.as_u16() == 429 || status.is_server_error() {
+        if download && (status.as_u16() == 429 || status.is_server_error()) {
             return Err((Some(status.as_u16()), format!("http-{}", status.as_u16())));
         }
 
         let mut out = Response::builder().status(status.as_u16());
-        for (k, v) in resp.headers() {
+        let response_headers = crate::gateway::headers::end_to_end_response(resp.headers());
+        for (k, v) in &response_headers {
             let name = k.as_str();
-            if matches!(
-                name,
-                "content-type"
-                    | "content-length"
-                    | "content-range"
-                    | "accept-ranges"
-                    | "content-disposition"
-                    | "content-encoding"
-                    | "cache-control"
-                    | "etag"
-                    | "last-modified"
-            ) {
+            if !download
+                || matches!(
+                    name,
+                    "content-type"
+                        | "content-length"
+                        | "content-range"
+                        | "accept-ranges"
+                        | "content-disposition"
+                        | "content-encoding"
+                        | "cache-control"
+                        | "etag"
+                        | "last-modified"
+                )
+            {
                 if let (Ok(hn), Ok(hv)) = (
                     HeaderName::from_bytes(name.as_bytes()),
                     HeaderValue::from_bytes(v.as_bytes()),
@@ -887,8 +936,11 @@ impl GatewayServer {
         req_headers: &hyper::HeaderMap,
         body: impl Into<reqwest::Body>,
     ) -> Response<GatewayBody> {
-        match self.try_forward(method, url, req_headers, body).await {
-            Ok(resp) => resp,
+        match self
+            .send_forward(method, url, req_headers, body, false)
+            .await
+        {
+            Ok(resp) => Self::routed(resp, "DIRECT"),
             Err((_, reason)) => Self::direct_error(reason),
         }
     }
@@ -956,366 +1008,13 @@ async fn tunnel_passthrough(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn mirror_4xx_retries_and_strips_connection_extensions() {
-        use crate::core::{
-            model::{MirrorNode, ProbeOutcome},
-            probe::Prober,
-        };
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let fixture = tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let _ = http1::Builder::new()
-                        .serve_connection(
-                            TokioIo::new(stream),
-                            service_fn(|request: Request<hyper::body::Incoming>| async move {
-                                assert!(!request.headers().contains_key("x-hop-secret"));
-                                let status = if request.uri().path().starts_with("/bad/") {
-                                    // 403 属于"节点本身有问题"，应触发容灾；404 是权威结果，见下一条测试
-                                    StatusCode::FORBIDDEN
-                                } else {
-                                    StatusCode::OK
-                                };
-                                Ok::<_, std::convert::Infallible>(
-                                    Response::builder()
-                                        .status(status)
-                                        .body(full_body(Bytes::new()))
-                                        .unwrap(),
-                                )
-                            }),
-                        )
-                        .await;
-                });
-            }
-        });
-        let cap = Capability::GithubRaw;
-        let scheduler = Arc::new(Scheduler::new(
-            vec![
-                MirrorNode::new("bad", format!("{base}/bad"), "a", [cap]),
-                MirrorNode::new("good", format!("{base}/good"), "b", [cap]),
-            ],
-            Prober::new(Duration::from_secs(1)).unwrap(),
-        ));
-        for (id, ms) in [("bad", 50), ("good", 100)] {
-            scheduler
-                .apply_probe_outcome(&ProbeOutcome {
-                    node_id: id.into(),
-                    capability: cap,
-                    ok: true,
-                    latency_ms: ms,
-                    throughput_bps: None,
-                    status_code: Some(200),
-                    reason: None,
-                })
-                .await;
-        }
-        let gateway = GatewayServer::new(scheduler.clone(), 0).unwrap();
-        let mut headers = hyper::HeaderMap::new();
-        headers.insert("connection", "x-hop-secret".parse().unwrap());
-        headers.insert("x-hop-secret", "secret".parse().unwrap());
-        let response = gateway
-            .route_and_forward_github(
-                &Method::GET,
-                "raw.githubusercontent.com",
-                "/a",
-                "https://raw.githubusercontent.com/a",
-                &headers,
-                Bytes::new(),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(scheduler.select_candidates(cap, 2).await[0].node.id, "good");
-        fixture.abort();
-    }
+#[path = "server_tests.rs"]
+mod tests;
 
-    #[tokio::test]
-    async fn mirror_404_is_authoritative_and_does_not_penalize_node() {
-        use crate::core::{
-            model::{MirrorNode, ProbeOutcome},
-            probe::Prober,
-        };
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let fixture = tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let _ = http1::Builder::new()
-                        .serve_connection(
-                            TokioIo::new(stream),
-                            service_fn(|_request: Request<hyper::body::Incoming>| async {
-                                Ok::<_, std::convert::Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::NOT_FOUND)
-                                        .body(full_body(Bytes::new()))
-                                        .unwrap(),
-                                )
-                            }),
-                        )
-                        .await;
-                });
-            }
-        });
-        let cap = Capability::GithubRaw;
-        let scheduler = Arc::new(Scheduler::new(
-            vec![MirrorNode::new("only", format!("{base}/only"), "a", [cap])],
-            Prober::new(Duration::from_secs(1)).unwrap(),
-        ));
-        scheduler
-            .apply_probe_outcome(&ProbeOutcome {
-                node_id: "only".into(),
-                capability: cap,
-                ok: true,
-                latency_ms: 40,
-                throughput_bps: None,
-                status_code: Some(200),
-                reason: None,
-            })
-            .await;
-        let gateway = GatewayServer::new(scheduler.clone(), 0).unwrap();
-        let response = gateway
-            .route_and_forward_github(
-                &Method::GET,
-                "raw.githubusercontent.com",
-                "/missing",
-                "https://raw.githubusercontent.com/missing",
-                &hyper::HeaderMap::new(),
-                Bytes::new(),
-            )
-            .await;
-        assert_eq!(
-            response.status(),
-            StatusCode::NOT_FOUND,
-            "404 is authoritative and must be passed through instead of failing over"
-        );
-        assert_eq!(
-            scheduler.select_candidates(cap, 1).await[0].node.id,
-            "only",
-            "a 404 response must not put a healthy mirror into cooldown"
-        );
-        fixture.abort();
-    }
+#[cfg(test)]
+#[path = "server_regression_tests.rs"]
+mod regression_tests;
 
-    #[tokio::test]
-    async fn preferred_direct_failure_retries_only_public_requests_on_mirror() {
-        use crate::core::{
-            model::{MirrorNode, ProbeOutcome},
-            probe::Prober,
-        };
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let direct_hits = Arc::new(AtomicUsize::new(0));
-        let mirror_hits = Arc::new(AtomicUsize::new(0));
-        let hits = (direct_hits.clone(), mirror_hits.clone());
-        let mock = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let (direct, mirror) = hits.clone();
-                tokio::spawn(async move {
-                    let service = service_fn(move |req: Request<hyper::body::Incoming>| {
-                        let status = if req.uri().path().starts_with("/mirror/") {
-                            mirror.fetch_add(1, Ordering::SeqCst);
-                            StatusCode::OK
-                        } else {
-                            direct.fetch_add(1, Ordering::SeqCst);
-                            StatusCode::SERVICE_UNAVAILABLE
-                        };
-                        async move {
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(status)
-                                    .body(full_body(Bytes::new()))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                });
-            }
-        });
-        let cap = Capability::GithubRaw;
-        let probe = ProbeOutcome {
-            node_id: "mock".into(),
-            capability: cap,
-            ok: true,
-            latency_ms: 10,
-            throughput_bps: None,
-            status_code: Some(200),
-            reason: None,
-        };
-        let node = MirrorNode::new("mock", format!("{origin}/mirror/"), "mock", [cap]);
-        let scheduler = Arc::new(Scheduler::new(
-            vec![node],
-            Prober::new(Duration::from_secs(1)).unwrap(),
-        ));
-        scheduler.record_direct_probes([probe.clone()]).await;
-        scheduler.apply_probe_outcome(&probe).await;
-        let mut gateway = GatewayServer::new(scheduler.clone(), 0).unwrap();
-        gateway.http_client = Client::builder().no_proxy().build().unwrap();
-        let target = format!("{origin}/file");
-        let mut headers = hyper::HeaderMap::new();
-        for _ in 0..2 {
-            let response = gateway
-                .route_and_forward_github(
-                    &Method::GET,
-                    "raw.githubusercontent.com",
-                    "/file",
-                    &target,
-                    &headers,
-                    Bytes::new(),
-                )
-                .await;
-            assert_eq!(response.status(), StatusCode::OK);
-        }
-        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(mirror_hits.load(Ordering::SeqCst), 2);
-        headers.insert(
-            hyper::header::AUTHORIZATION,
-            HeaderValue::from_static("test"),
-        );
-        let response = gateway
-            .route_and_forward_github(
-                &Method::GET,
-                "raw.githubusercontent.com",
-                "/file",
-                &target,
-                &headers,
-                Bytes::new(),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        assert_eq!(direct_hits.load(Ordering::SeqCst), 2);
-        assert_eq!(mirror_hits.load(Ordering::SeqCst), 2);
-        mock.abort();
-    }
-
-    #[tokio::test]
-    async fn large_git_body_streams_to_origin_in_full() {
-        let origin = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let url = format!("http://{}/upload", origin.local_addr().unwrap());
-        let fixture = tokio::spawn(async move {
-            let (io, _) = origin.accept().await.unwrap();
-            http1::Builder::new()
-                .keep_alive(false)
-                .serve_connection(
-                    TokioIo::new(io),
-                    service_fn(|request: Request<hyper::body::Incoming>| async move {
-                        let mut bytes = 0usize;
-                        let mut body = request.into_body();
-                        while let Some(frame) = body.frame().await {
-                            if let Ok(chunk) = frame.unwrap().into_data() {
-                                bytes += chunk.len();
-                            }
-                        }
-                        Ok::<_, std::convert::Infallible>(Response::new(full_body(Bytes::from(
-                            bytes.to_string(),
-                        ))))
-                    }),
-                )
-                .await
-                .unwrap();
-        });
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let scheduler = Scheduler::new(
-            vec![],
-            crate::core::probe::Prober::new(Duration::from_secs(1)).unwrap(),
-        );
-        let mut server = GatewayServer::new(Arc::new(scheduler), 0)
-            .unwrap()
-            .with_public_git_repositories(["o/r".into()]);
-        let client = Client::builder().no_proxy().build().unwrap();
-        server.http_client = client.clone();
-        let proxy = tokio::spawn(async move {
-            let (io, _) = listener.accept().await.unwrap();
-            let server = &server;
-            let url = &url;
-            http1::Builder::new()
-                .keep_alive(false)
-                .serve_connection(
-                    TokioIo::new(io),
-                    service_fn(move |request: Request<hyper::body::Incoming>| async move {
-                        let (parts, body) = request.into_parts();
-                        Ok::<_, std::convert::Infallible>(
-                            server
-                                .forward_incoming(
-                                    &parts.method,
-                                    "github.com",
-                                    "/o/r/git-upload-pack",
-                                    url,
-                                    &parts.headers,
-                                    body,
-                                )
-                                .await,
-                        )
-                    }),
-                )
-                .await
-                .unwrap();
-            assert_eq!(server.traffic.recent(1).await[0].note, "streaming-direct");
-        });
-        let size = 16 * 1024 * 1024 + 1;
-        let received = client
-            .post(format!("http://{address}/upload"))
-            .body(vec![0; size])
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert_eq!(received, size.to_string());
-        fixture.await.unwrap();
-        proxy.await.unwrap();
-    }
-
-    #[test]
-    fn test_parse_host_and_path_normal() {
-        assert_eq!(
-            parse_host_and_path("https://github.com/a/b/releases/download/v1/x.zip"),
-            Some((
-                "github.com".to_string(),
-                "/a/b/releases/download/v1/x.zip".to_string()
-            ))
-        );
-        // 带查询参数必须完整保留
-        assert_eq!(
-            parse_host_and_path("https://github.com/o/r.git/info/refs?service=git-upload-pack"),
-            Some((
-                "github.com".to_string(),
-                "/o/r.git/info/refs?service=git-upload-pack".to_string()
-            ))
-        );
-    }
-
-    #[test]
-    fn test_parse_host_and_path_rejects_invalid() {
-        // 非 https 必须拒绝
-        assert_eq!(parse_host_and_path("http://github.com/a/b"), None);
-        // 缺少路径分隔符必须拒绝
-        assert_eq!(parse_host_and_path("https://github.com"), None);
-        // 完全非法输入
-        assert_eq!(parse_host_and_path("not-a-url"), None);
-        assert_eq!(parse_host_and_path(""), None);
-    }
-
-    #[test]
-    fn test_stream_and_full_body_constructors() {
-        // 构造器必须能正常生成响应体（含空体）
-        let b1 = full_body(Bytes::from_static(b"hello"));
-        let b2 = full_body(Bytes::new());
-        // 只要不 panic 即通过；额外确认类型可被 Response 使用
-        let resp = Response::builder().status(200).body(b1).unwrap();
-        assert_eq!(resp.status(), 200);
-        drop(resp);
-        drop(b2);
-    }
-}
+#[cfg(test)]
+#[path = "server_tls_tests.rs"]
+mod tls_integration_tests;

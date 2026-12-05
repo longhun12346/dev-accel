@@ -6,6 +6,7 @@ pub mod manager;
 pub mod platform;
 pub mod runtime;
 pub mod state;
+mod tool_config;
 pub mod user_env;
 pub mod watchdog;
 pub mod winget;

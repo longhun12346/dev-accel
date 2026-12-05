@@ -1,5 +1,12 @@
 //! RFC 9110 §7.6.1: connection options name additional hop-by-hop fields.
 pub fn end_to_end(headers: &hyper::HeaderMap) -> hyper::HeaderMap {
+    let mut clean = end_to_end_response(headers);
+    clean.remove("host");
+    clean.remove("content-length");
+    clean
+}
+
+pub fn end_to_end_response(headers: &hyper::HeaderMap) -> hyper::HeaderMap {
     let mut clean = headers.clone();
     for value in headers.get_all(hyper::header::CONNECTION) {
         if let Ok(value) = value.to_str() {
@@ -18,25 +25,11 @@ pub fn end_to_end(headers: &hyper::HeaderMap) -> hyper::HeaderMap {
         "trailer",
         "transfer-encoding",
         "upgrade",
-        "host",
-        "content-length",
     ] {
         clean.remove(name);
     }
     clean
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn removes_proxy_credentials_and_connection_named_fields() {
-        let mut headers = hyper::HeaderMap::new();
-        headers.insert("proxy-authorization", "Basic secret".parse().unwrap());
-        headers.insert("connection", "keep-alive, x-private".parse().unwrap());
-        headers.insert("x-private", "secret".parse().unwrap());
-        headers.insert("range", "bytes=0-3".parse().unwrap());
-        let cleaned = end_to_end(&headers);
-        assert_eq!(cleaned.len(), 1);
-        assert!(cleaned.contains_key("range"));
-    }
-}
+#[path = "headers_tests.rs"]
+mod tests;

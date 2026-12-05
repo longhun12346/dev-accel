@@ -35,6 +35,7 @@ pub fn apply_git_config(key: &str, value: &str) -> Result<TakeoverEntry> {
     Ok(TakeoverEntry {
         key: format!("git:{key}"),
         original_value: original,
+        target: None,
         applied_value: value.to_string(),
     })
 }
@@ -61,6 +62,7 @@ pub(super) fn takeover(
                 TakeoverEntry {
                     key: id,
                     original_value: get_global_git_config(key)?,
+                    target: None,
                     applied_value: value.into(),
                 },
             ));

@@ -132,6 +132,7 @@ pub(super) fn takeover_env(snapshot: &mut EnvStateSnapshot, name: &str, value: &
         TakeoverEntry {
             key: format!("env:{name}"),
             original_value: get_user_env(name)?,
+            target: None,
             applied_value: value.into(),
         },
         || apply_user_env(name, value).map(|_| ()),
@@ -143,6 +144,7 @@ pub(super) fn takeover_env(snapshot: &mut EnvStateSnapshot, name: &str, value: &
         TakeoverEntry {
             key: format!("env:{name}"),
             original_value: get_user_env(name)?,
+            target: None,
             applied_value: value.into(),
         },
         || apply_user_env(name, value).map(|_| ()),

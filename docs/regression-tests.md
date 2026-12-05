@@ -1,0 +1,150 @@
+# 审查问题回归覆盖（2026-12-05）
+
+初始阶段只建立了断言正确行为的回归基线；后续执行已修复实现并补充端到端、故障和覆盖率检查。
+原先的 15 项 Rust、2 项 DOM 失败均已修绿，没有改成 `ignore`、`should_panic` 或“漏洞存在即通过”。
+测试通过仍不等于完整真机验收，也不等于所有分支都已覆盖。
+
+## 运行
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --all-targets --locked --no-fail-fast
+
+# Node.js 24 LTS（24.15+）或 26+，仅用于 DOM 测试
+npm ci --ignore-scripts
+npm audit --audit-level=high
+npm test
+
+# 真实浏览器交互；CI 使用固定版本 Chromium，本地可用独立的 Edge 通道
+npx playwright install chromium
+npm run test:e2e
+
+# Rust 官方 LLVM 工具 + 成熟覆盖率工具
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov --version 0.9.3 --locked
+cargo llvm-cov --all-targets --locked --json --output-path dist/coverage.json --ignore-filename-regex '[/\\]tests[/\\]|_tests\.rs$'
+python scripts/check-coverage.py dist/coverage.json
+```
+
+`--no-fail-fast` 让 Cargo 在库测试失败后继续运行集成测试，便于一次查看所有问题。
+本地建议把 `DEV_ACCEL_HOME` 指向独立测试目录；CI 已指向 runner 的临时目录。
+需要改环境变量的新增测试会自行启动隔离子进程，设置独立应用目录、npm 用户/全局
+配置与缓存，并绕过 loopback fixture 的环境/系统出口代理。
+
+## 本轮本地执行记录
+
+已补充最初 11 类问题的回归、完整 TLS 链路和后续故障矩阵，并替换了错误的镜像 404 权威期望。
+当前本地结果：
+
+| 检查 | 本地结果 |
+| --- | --- |
+| Rust 格式、Clippy（`-D warnings`） | 通过 |
+| Windows Rust 完整测试 | 118 项全部通过，0 ignore |
+| jsdom DOM 测试 | 4 项全部通过，0 skipped |
+| Playwright 浏览器 E2E | 7 项全部通过；本地 Edge 158 独立无头配置 |
+| 覆盖率门槛自身的故障测试 | 4 项通过 |
+| `npm ci --ignore-scripts` | 通过 |
+| `npm audit --audit-level=high` | 通过，0 vulnerabilities |
+| Linux PID 身份 3 项测试 | 已接入 Ubuntu CI，未在当前 Windows 上执行 |
+
+本机没有 Go SDK，Go CLI 持久化用例使用隔离的 Node 测试替身；CI 已配置安装真实 Go 并设置
+`DEV_ACCEL_REQUIRE_GO=1`，不允许偷偷退回替身。npm 和 pip 配置测试使用本地真实工具及临时文件。
+没有推送或触发新的远程 CI，也没有为测试安装 WSL。
+
+## 覆盖率和门槛
+
+`cargo-llvm-cov 0.9.3` / Rust 1.99.1 / LLVM 23.1.1，Windows 编译目标：
+
+| 范围 | 行覆盖率 | 区域覆盖率 |
+| --- | ---: | ---: |
+| 全部已编译 Rust 实现 | 72.45% | 69.13% |
+| 关键转发与恢复文件集合 | 88.07% | 83.88% |
+
+全局门槛：行 ≥70%、区域 ≥65%；关键集合：行 ≥80%、区域 ≥75%，且其中每个文件行 ≥70%。
+范围在 `scripts/check-coverage.py` 显式列出；缺失关键文件也会失败。
+该脚本只消费 LLVM 官方 JSON，并不重新实现覆盖率引擎。
+
+20 个内联测试模块通过 Rust AST 提取到独立 `*_tests.rs`，保留测试内容、模块名称和原始字符串。
+只排除测试文件，不隐藏 Windows 原生代码；因此 0% 的原生环境/托盘等缺口仍在完整报告里。
+没有采集不稳定的分支/MCDC 指标，也没有把 Rust 指标当作内置 JavaScript 覆盖率。
+此 Windows 基线不能外推为 Linux/macOS 覆盖率。
+
+CI 新增独立 Windows coverage job、JSON/HTML artifact 与门槛，浏览器 job 运行 Playwright。
+本地报告位于 `dist/coverage-windows.json`、`dist/coverage-summary.json`、`dist/coverage-html/html/`。
+
+## 问题到用例的对应关系
+
+| Review | 覆盖内容 | 正式用例 |
+| --- | --- | --- |
+| R1 / P1 固定叶证书到期日 | Rustls 真实链验证，当前时刻与滚动未来时刻，五个白名单域名 | `regression_fresh_leaf_has_a_rolling_usable_lifetime` |
+| R2 / P1 探针内网跳转 | Raw、Git、Release 三种有效载荷；302 后另一 loopback 服务不能收到请求 | `regression_raw_probe_blocks_private_redirects`、`regression_git_probe_blocks_private_redirects`、`regression_release_probe_blocks_private_redirects` |
+| R3 / P1 NO_PROXY 绕过 DNS | 先确认 localhost. 真能连接测试监听器，再配置代理/NO_PROXY，禁止后续私网 TLS 连接 | `regression_no_proxy_keeps_private_dns_redirects_blocked` |
+| R4 / P1 直连响应语义 | 401 challenge、多条 Set-Cookie、Vary、307/Location 由调用客户端处理 | `regression_direct_forward_preserves_authentication_challenges`、`regression_direct_forward_preserves_all_session_cookies`、`regression_direct_redirect_is_returned_to_the_calling_client` |
+| R5 / P1 npm 配置层回滚 | 环境变量遮蔽有效值时，实际写入的用户文件仍应恢复 | `regression_npm_environment_override_does_not_leave_a_user_mirror` |
+| R6 / P2 无效 URL 日志 | userinfo、query、fragment、非法端口导致的解析错误上下文均不得泄露占位凭据 | `regression_rejected_mirror_urls_never_log_credentials` |
+| R7 / P2 镜像 404/410 | 缓存 miss 后尝试另一健康节点；全部 miss 后回源；不冷却整个节点 | `regression_mirror_cache_miss_tries_other_healthy_nodes`、`regression_all_mirror_cache_misses_fall_back_to_origin` |
+| R8 / P2 无界探针响应体 | 使用逐块生成的 8 MiB 响应，检查读取及时结束而不是等请求超时 | `regression_raw_probe_has_a_response_body_budget`、`regression_git_probe_has_a_response_body_budget` |
+| R9 / P2 元数据总截止时间 | manifest 持续每 2 秒到达数据仍必须遵守总体探测预算 | `regression_registry_metadata_has_an_overall_deadline` |
+| R10 / P2 PID 身份 | Linux 旧快照 start time 不匹配：离线恢复、启动恢复；活着的无关 PID 不能被 runtime 当作网关 | `regression_offline_restore_uses_pid_and_start_time`、`regression_startup_recovers_a_snapshot_with_a_reused_pid`、`regression_stale_runtime_does_not_identify_an_unrelated_live_process_as_gateway` |
+| R11 / P2 平台开关禁用 | 在真实 jsdom DOM 中执行内置 HTML/JS，刷新后不支持的 PAC/自启动仍禁用 | `tests/web/dashboard.test.cjs` 的两项 `regression:` 用例 |
+
+原先断言“镜像 404 是权威结果”的单元测试已替换为正确的容灾契约，而非同时保留互相冲突的
+两个测试。
+
+## 正向对照
+
+为防止粗糙修复通过回归测试，同时加入：
+
+- `leaf_validity_is_bounded_by_its_persisted_issuer`：叶证书有效期仍受真实持久 issuer 限制。
+- `configured_loopback_raw_origin_remains_probeable`：本地显式 Raw 镜像仍能正常探测。
+- `configured_loopback_registry_origin_remains_probeable`：本地显式 Registry 正常 JSON 仍能探测。
+- `progressing_download_outlives_its_stall_timeout`：有持续进展的大文件转发不能重新引入总时限。
+- `direct_forward_still_removes_response_hop_by_hop_headers`：保留直连会话头不能泄漏逐跳头。
+- `npm_user_registry_without_an_environment_override_round_trips`：正常用户配置及无关 npm 项仍恢复。
+- DOM 的 supported idle / pending 两项用例：支持的平台可操作，进行中的操作仍禁用。
+
+## 后续补充的关键路径
+
+- **真正的网关 TLS**：实际 CONNECT、受限 CA 握手、HTTP 路由、HTTPS 原站和 HTTP 镜像，
+  验证敏感头不经过镜像、Range 流式返回、错误证书名称被拒绝、响应体中断不会假装正常 EOF。
+  原站通过 reqwest 官方 DNS override 和测试 CA 指向本地，不修改系统信任存储。
+- **代理/DNS**：NO_PROXY 域名/子域/通配、HTTP 与 HTTPS 代理协议不匹配、空/混合/重绑定 DNS
+  答案、逐跳 URL 约束，以及受信任企业代理认证和社区节点不能借用企业代理路由。
+- **配置故障**：journal 持久化失败前不得修改工具；部分写入失败的补偿；补偿失败保留 journal
+  并可重试；环境配置切换后恢复原始文件；损坏偏好不会被默认配置覆盖。
+  关闭偏好先持久化，用户本次会话的手动选择不会被启动测速恢复覆盖。
+- **完整内容验证**：`/api/verify` 校验完整限量内容，不只检查 200；路由由本次响应携带，
+  不会误读并发请求的最新流量记录。
+- **诊断隐私**：doctor 与控制台诊断字段也脱敏已有代理/PAC URL，避免把原有配置中的
+  userinfo 或查询凭据打印出来。
+- **真实浏览器**：点击→API→状态回显、失败撤销乐观开关、延迟轮询响应、认证失效、
+  状态服务故障、剪贴板拒绝及直连验证结果。API 变更边界用专用 fixture，不做真实系统接管。
+
+## 测试约束与隔离
+
+- HTTP mock 使用现有 Hyper/Tokio，连接由 JoinSet 管理，fixture 丢弃时取消，不手写 HTTP 协议。
+- TLS/证书测试使用 Rustls 官方 verifier 和既有 rcgen 签发路径，不手写 X.509 验证器。
+- DOM 测试使用 jsdom + Node 内置 test runner，不手写 DOM 模拟器，不新增生产前端构建。
+- Node 依赖精确固定在 package-lock，安装禁用 lifecycle scripts；CI 使用固定 SHA 的
+  actions/setup-node，npm audit 阻断 high/critical，并纳入 Dependabot。
+- npm 与应用状态只写隔离目录；不会安装真实根证书、接管真实 PAC、修改真实 Git 配置或自启动。
+- npm/Go 用实际持久化文件快照及原生 CLI；pip 复用原生文件选择与 Python configparser，
+  内容经 Rust 的同一 durable atomic-write 持久化。Windows npm 不再经过 cmd.exe 解释 URL。
+- Linux runtime 误识别测试给子进程清空 PATH，防止错误分支打开真实浏览器（含 WSL opener）。
+- HTTP 回归不依赖公网响应。Linux 启动用例与原有 CLI 启动测试一样，后台测速可能启动，
+  但测试只等待 loopback health，不依赖其结果；退出由 RAII 子进程 guard 管理。
+- 所有网络测试都有请求/测试截止时间，不使用固定大文件实网下载。
+- R1 本轮维护契约为“新签发证书至少还有 60 天可用期”；这是显式的测试策略，不是声称 TLS
+  标准要求 60 天。将来调整签发/自动轮换策略时需一起评估该契约。
+- R8 fixture 每次只分配/复用 16 KiB，通过流生成 8 MiB；512 KiB 的输出预算含连接器预取余量。
+  同时要求及时结束，避免未做大小限制却仅靠总超时“通过”。
+- R9 8 秒预算允许 1 秒调度余量，13 秒为测试防挂死兜底；大文件转发有独立正向对照。
+
+## 平台和验收边界
+
+Linux PID 用例仅在 Linux 编译执行，进入已有 Ubuntu CI 矩阵。
+当前 Windows 本地不能替代 Linux 的执行结果；没有为测试安装 WSL/虚拟机。
+
+这些是代码/协议/DOM 回归，不替代真实桌面的证书信任、PAC、托盘、自启动、签名和异常恢复
+验收。上述真机项目继续保留 TODO。

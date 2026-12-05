@@ -35,14 +35,18 @@ pub fn lock_recovery(path: &Path) -> Result<std::fs::File> {
 /// 启动独立看门狗子进程，监控主进程存活并在异常崩溃时按 `state.json` 安全还原配置
 pub fn spawn_watchdog(parent_pid: u32, state_path: &Path) -> Result<()> {
     let exe = std::env::current_exe()?;
-    silent_command(&exe.to_string_lossy())
-        .args([
-            "watchdog",
-            "--pid",
-            &parent_pid.to_string(),
-            "--state",
-            &state_path.to_string_lossy(),
-        ])
+    let mut command = silent_command(&exe.to_string_lossy());
+    command.args([
+        "watchdog",
+        "--pid",
+        &parent_pid.to_string(),
+        "--state",
+        &state_path.to_string_lossy(),
+    ]);
+    if let Some(start) = process_start_time(parent_pid) {
+        command.args(["--pid-start", &start.to_string()]);
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -53,8 +57,16 @@ pub fn spawn_watchdog(parent_pid: u32, state_path: &Path) -> Result<()> {
 /// 看门狗主循环：Windows 下通过 Win32 `WaitForSingleObject` 零轮询阻塞等待目标 PID 退出（0% CPU），
 /// 进程消失后若 `state.json` 仍存在则立即执行安全回滚。
 pub fn run_watchdog_loop(target_pid: u32, state_path: &Path) -> Result<()> {
+    run_watchdog_loop_with_start(target_pid, process_start_time(target_pid), state_path)
+}
+
+pub fn run_watchdog_loop_with_start(
+    target_pid: u32,
+    start: Option<u64>,
+    state_path: &Path,
+) -> Result<()> {
     info!(target_pid, path = %state_path.display(), "watchdog started (zero-polling)");
-    wait_for_process_exit(target_pid);
+    wait_for_process_exit(target_pid, start)?;
     let _recovery_lock = lock_recovery(state_path)?;
 
     if let Some(mut snapshot) = EnvStateSnapshot::load_from(state_path)? {
@@ -67,7 +79,11 @@ pub fn run_watchdog_loop(target_pid: u32, state_path: &Path) -> Result<()> {
         }
     }
     let runtime_path = default_runtime_path();
-    if RuntimeInfo::load_from(&runtime_path)?.is_some_and(|rt| rt.pid == target_pid) {
+    if RuntimeInfo::load_from(&runtime_path)?.is_some_and(|rt| {
+        rt.pid == target_pid
+            && rt.pid_start == start
+            && !is_process_alive_with_start(target_pid, start)
+    }) {
         std::fs::remove_file(runtime_path)?;
     }
     Ok(())
@@ -77,25 +93,45 @@ pub fn run_watchdog_loop(target_pid: u32, state_path: &Path) -> Result<()> {
 const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
 
 #[cfg(windows)]
-fn wait_for_process_exit(pid: u32) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE};
+fn wait_for_process_exit(pid: u32, expected_start: Option<u64>) -> Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     unsafe {
-        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if !handle.is_null() {
-            WaitForSingleObject(handle, INFINITE);
-            CloseHandle(handle);
+        let handle = OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
+        if handle.is_null() {
+            if GetLastError() == ERROR_INVALID_PARAMETER {
+                return Ok(());
+            }
+            anyhow::bail!("watchdog cannot safely obtain the parent process handle");
         }
+        // Read the identity from the same OS handle we wait on: no PID-reuse
+        // race between a separate liveness check and OpenProcess.
+        let actual_start = windows_creation_time(handle);
+        if expected_start.is_some() && actual_start.is_none() {
+            CloseHandle(handle);
+            anyhow::bail!("watchdog cannot safely inspect the parent process identity");
+        }
+        if expected_start.is_none_or(|start| actual_start == Some(start)) {
+            WaitForSingleObject(handle, INFINITE);
+        }
+        CloseHandle(handle);
     }
+    Ok(())
 }
 
 #[cfg(not(windows))]
-fn wait_for_process_exit(pid: u32) {
+fn wait_for_process_exit(pid: u32, expected_start: Option<u64>) -> Result<()> {
     // 记录启动时间，避免 PID 被复用后误判为"主进程仍存活"而永不还原。
-    let expected_start = process_start_time(pid);
     while is_process_alive_with_start(pid, expected_start) {
         std::thread::sleep(Duration::from_secs(2));
     }
+    Ok(())
 }
 
 /// Linux 上 `/proc/<pid>/stat` 的第 22 个字段是进程启动时间（自开机以来的时钟滴答），
@@ -110,7 +146,53 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
     fields.get(19)?.parse().ok()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(windows)]
+fn windows_creation_time(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = creation;
+    let mut kernel = creation;
+    let mut user = creation;
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    (ok != 0)
+        .then_some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+#[cfg(windows)]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let result = windows_creation_time(handle);
+    unsafe {
+        CloseHandle(handle);
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    let pid = i32::try_from(pid).ok()?;
+    let info = libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0).ok()?;
+    info.pbi_start_tvsec
+        .checked_mul(1_000_000)?
+        .checked_add(info.pbi_start_tvusec)
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android"
+)))]
 pub fn process_start_time(_pid: u32) -> Option<u64> {
     None
 }
@@ -120,10 +202,7 @@ fn recorded_process_alive(snapshot: &EnvStateSnapshot, pid: u32) -> bool {
     if snapshot.pid != pid {
         return false;
     }
-    match snapshot.pid_start {
-        Some(start) => process_start_time(pid) == Some(start),
-        None => is_process_alive(pid),
-    }
+    is_process_alive_with_start(pid, snapshot.pid_start)
 }
 
 /// 进程存活且启动时间匹配（无启动时间信息时退化为仅判存活）。
@@ -132,7 +211,8 @@ pub fn is_process_alive_with_start(pid: u32, expected_start: Option<u64>) -> boo
         return false;
     }
     match expected_start {
-        Some(start) => process_start_time(pid) == Some(start),
+        // Failure to inspect a live process is not proof it exited.
+        Some(start) => process_start_time(pid).is_none_or(|actual| actual == start),
         None => true,
     }
 }
@@ -169,12 +249,14 @@ fn restore_tool_entry(entry: &TakeoverEntry) -> Result<bool> {
 
 #[cfg(windows)]
 pub fn is_process_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
     unsafe {
         let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
         if handle.is_null() {
-            return false;
+            return GetLastError() == ERROR_ACCESS_DENIED;
         }
         let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
         CloseHandle(handle);
