@@ -234,6 +234,7 @@ pub fn apply_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
     snapshot.entries.push(TakeoverEntry {
         key: PAC_KEY.into(),
         original_value: Some(serde_json::to_string(&original)?),
+        target: None,
         applied_value: serde_json::to_string(&applied)?,
     });
     if let Err(error) = snapshot.persist(&default_state_path()) {
@@ -385,6 +386,7 @@ pub fn apply_user_env(name: &str, value: &str) -> Result<TakeoverEntry> {
     Ok(TakeoverEntry {
         key: format!("env:{name}"),
         original_value: original,
+        target: None,
         applied_value: value.into(),
     })
 }
@@ -481,19 +483,5 @@ pub fn winget_status() -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn service_path_escapes_spaces() {
-        let text = service_text().unwrap();
-        assert!(text.contains("ExecStart="));
-        assert!(text.contains("serve --silent --no-tray"));
-    }
-
-    #[test]
-    fn managed_environment_is_allowlisted() {
-        assert!(env_export("HF_ENDPOINT", "https://example.test/a b").is_ok());
-        assert!(env_export("PATH", "bad").is_err());
-    }
-}
+#[path = "linux_tests.rs"]
+mod tests;

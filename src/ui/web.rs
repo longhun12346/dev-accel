@@ -277,6 +277,8 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     let activeCap = 'github-release';
     let logFilter = 'all';
     let statusLoading = false;
+    let statusGeneration = 0;
+    let lastStatusError = '';
     const pendingActions = new Set();
     const pendingDesired = new Map();
     const activityLog = [];
@@ -292,10 +294,13 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       btn.disabled = true;
       btn.textContent = '验证中...';
       try {
-        await runAction('verify', () => apiPost('/api/verify'));
+        const result = await runAction('verify', () => apiPost('/api/verify'));
         const latest = stateData?.traffic?.[0];
         toast('验证成功！已在下方实时动态中记录本次转发');
-        if (latest) {
+        if (result.verification) {
+          document.getElementById('verification-result').textContent =
+            `最近验证：${result.verification.via} · HTTP ${result.verification.status} · 内容校验通过`;
+        } else if (latest) {
           document.getElementById('verification-result').textContent =
             `最近验证：${latest.via} · HTTP ${latest.status} · ${latest.note}`;
         }
@@ -343,11 +348,24 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         probe: document.getElementById('btnProbe'),
       };
       for (const [key, control] of Object.entries(controls)) {
-        if (control) control.disabled = pendingActions.has(key);
+        const platform = stateData?.env?.platform || {};
+        const unsupported = key === 'github' ? platform.system_proxy === false
+          : key === 'autostart' ? platform.autostart === false : false;
+        if (control) {
+          control.disabled = unsupported || pendingActions.has(key) || !!lastStatusError;
+          if (!pendingActions.has(key) && stateData && control.type === 'checkbox') {
+            const env = stateData.env || {};
+            control.checked = key === 'github' ? !!env.github_accel_enabled
+              : key === 'git' ? !!env.git_accel_enabled : !!env.autostart_enabled;
+          }
+        }
       }
     }
 
     async function runAction(key, action) {
+      // Invalidate any polling snapshot started before this mutation.
+      statusGeneration++;
+      statusLoading = false;
       pendingActions.add(key);
       syncPendingControls();
       logActivity(`${key} 操作进行中`);
@@ -359,10 +377,11 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         logActivity(`${key} 操作失败：${error.message}`, 'bad');
         throw error;
       } finally {
+        await loadStatus(true);
         pendingActions.delete(key);
         pendingDesired.delete(key);
         syncPendingControls();
-        await loadStatus(true);
+        renderEcos();
       }
     }
 
@@ -373,9 +392,14 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       });
     }
 
-    function copyText(txt, label) {
-      navigator.clipboard?.writeText(txt);
-      toast('已复制: ' + label);
+    async function copyText(txt, label) {
+      try {
+        if (!navigator.clipboard) throw new Error('浏览器未提供剪贴板权限');
+        await navigator.clipboard.writeText(txt);
+        toast('已复制: ' + label);
+      } catch (error) {
+        toast('复制失败：' + error.message);
+      }
     }
 
     async function toggleEco(id, title, enabled) {
@@ -631,9 +655,16 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
     async function loadStatus(force = false) {
       if (statusLoading && !force) return;
       statusLoading = true;
+      const generation = ++statusGeneration;
       try {
       const res = await fetch('/api/status', { headers: { 'X-Dev-Accel-Token': TOKEN } });
-      stateData = await res.json();
+      if (!res.ok) throw new Error(res.status === 403
+        ? '控制台认证已失效，请运行 dev-accel open 重新打开'
+        : `状态请求返回 HTTP ${res.status}`);
+      const snapshot = await res.json();
+      if (generation !== statusGeneration) return;
+      stateData = snapshot;
+      lastStatusError = '';
       const env = stateData.env || {};
       const platform = env.platform || {};
       document.getElementById('github-title').textContent = platform.winget ? 'GitHub 下载 & winget' : 'GitHub 下载';
@@ -702,9 +733,13 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       renderLogs();
       syncPendingControls();
       } catch (error) {
-        logActivity('状态刷新失败：' + error.message, 'bad');
+        if (generation === statusGeneration && lastStatusError !== error.message) {
+          lastStatusError = error.message;
+          logActivity('状态刷新失败：' + error.message, 'bad');
+          syncPendingControls();
+        }
       } finally {
-        statusLoading = false;
+        if (generation === statusGeneration) statusLoading = false;
       }
     }
 
@@ -716,20 +751,5 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
 "#;
 
 #[cfg(test)]
-mod tests {
-    use super::INDEX_HTML;
-
-    #[test]
-    fn status_renderers_do_not_parse_dynamic_html_or_event_attributes() {
-        let (_, script) = INDEX_HTML.split_once("<script>").unwrap();
-        for sink in [
-            "innerHTML",
-            "outerHTML",
-            "insertAdjacentHTML",
-            "document.write",
-            "setAttribute('on",
-        ] {
-            assert!(!script.contains(sink), "unexpected markup sink: {sink}");
-        }
-    }
-}
+#[path = "web_tests.rs"]
+mod tests;

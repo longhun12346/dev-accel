@@ -8,6 +8,10 @@ pub struct RuntimeInfo {
     pub pid: u32,
     pub port: u16,
     pub ui_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
 }
 
 pub fn default_app_data_dir() -> PathBuf {
@@ -28,6 +32,63 @@ pub fn default_runtime_path() -> PathBuf {
 }
 
 impl RuntimeInfo {
+    /// Verify the instance, not just the PID (which can have been reused).
+    /// Legacy versions are checked through their authenticated status endpoint.
+    pub async fn is_running(&self) -> Result<bool> {
+        if !crate::env::watchdog::is_process_alive_with_start(self.pid, self.pid_start) {
+            return Ok(false);
+        }
+        let ui = reqwest::Url::parse(&self.ui_url)?;
+        anyhow::ensure!(
+            ui.scheme() == "http"
+                && ui.host_str() == Some("127.0.0.1")
+                && ui.port_or_known_default() == Some(self.port)
+                && ui.username().is_empty()
+                && ui.password().is_none(),
+            "invalid local instance metadata"
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()?;
+        let path = if self.instance_id.is_some() {
+            "/health"
+        } else {
+            "/api/status"
+        };
+        let mut request = client.get(format!("http://127.0.0.1:{}{path}", self.port));
+        if self.instance_id.is_none() {
+            let token = ui
+                .query_pairs()
+                .find(|(key, _)| key == "token")
+                .map(|(_, value)| value.into_owned())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("legacy runtime has no authentication token"))?;
+            request = request.header("X-Dev-Accel-Token", token);
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) if error.is_connect() => return Ok(false),
+            Err(_) => anyhow::bail!("无法确认现有实例状态，请安全退出旧实例后重试"),
+        };
+        if !response.status().is_success() {
+            return Ok(false);
+        }
+        let value: serde_json::Value = serde_json::from_slice(
+            &crate::core::network::bounded_bytes(response, 256 * 1024).await?,
+        )?;
+        Ok(match &self.instance_id {
+            Some(expected) => {
+                value.get("instance_id").and_then(|value| value.as_str()) == Some(expected.as_str())
+            }
+            None => {
+                value
+                    .get("capabilities")
+                    .is_some_and(serde_json::Value::is_array)
+                    && value.get("env").is_some_and(serde_json::Value::is_object)
+            }
+        })
+    }
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -42,6 +103,22 @@ impl RuntimeInfo {
         }
         let raw = std::fs::read_to_string(path)?;
         Ok(Some(serde_json::from_str(&raw)?))
+    }
+}
+
+pub fn try_lock_instance() -> Result<Option<std::fs::File>> {
+    let path = default_app_data_dir().join("instance.lock");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }
 }
 
@@ -62,3 +139,7 @@ pub fn silent_command(program: &str) -> std::process::Command {
 pub fn open_in_browser(url: &str) {
     let _ = open::that_detached(url);
 }
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod tests;

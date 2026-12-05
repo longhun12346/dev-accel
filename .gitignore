@@ -1,5 +1,8 @@
 /target
 /dist
+/node_modules/
+__pycache__/
+*.pyc
 Cargo.lock
 *.log
 .DS_Store

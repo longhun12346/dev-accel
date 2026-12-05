@@ -22,6 +22,7 @@ pub fn run_doctor() -> Result<()> {
                 .unwrap_or_else(|| "Git 默认 TLS 后端".into());
             let gh_proxy = get_global_git_config("http.https://github.com.proxy")?
                 .unwrap_or_else(|| "<未设置>".into());
+            let gh_proxy = crate::gateway::traffic::redact_target(&gh_proxy);
             println!("       - http.sslbackend:              {ssl_backend}");
             println!("       - http.https://github.com.proxy: {gh_proxy}");
         }
@@ -48,6 +49,7 @@ pub fn run_doctor() -> Result<()> {
         .ok()
         .flatten()
         .unwrap_or_else(|| "<未设置>".into());
+    let pac = crate::gateway::traffic::redact_target(&pac);
     println!("[INFO] 系统 PAC:     {pac}");
     if is_global_proxy_enabled() {
         println!("[WARN] 检测到系统已开启其他代理，请注意与 PAC 冲突");

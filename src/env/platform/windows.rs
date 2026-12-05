@@ -52,6 +52,7 @@ pub fn apply_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
             TakeoverEntry {
                 key: "wininet:AutoConfigURL".into(),
                 original_value: wininet::get_pac_url()?,
+                target: None,
                 applied_value: pac.clone(),
             },
             || wininet::apply_pac_url(&pac).map(|_| ()),
@@ -69,6 +70,7 @@ pub fn apply_github(snapshot: &mut EnvStateSnapshot, port: u16) -> Result<()> {
             TakeoverEntry {
                 key: "winget:network.downloader".into(),
                 original_value: winget::get_winget_downloader(&path)?,
+                target: None,
                 applied_value: "wininet".into(),
             },
             || winget::apply_winget_wininet(&path).map(|_| ()),

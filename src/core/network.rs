@@ -6,7 +6,12 @@ use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     Client, Url,
 };
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 fn public_ip(ip: IpAddr) -> bool {
     let ip = match ip {
@@ -20,11 +25,31 @@ fn public_ip(ip: IpAddr) -> bool {
 }
 
 #[derive(Debug)]
-struct PublicDns;
-impl Resolve for PublicDns {
+struct SystemDns;
+impl Resolve for SystemDns {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {
             let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            Ok(Box::new(addresses.into_iter()) as Addrs)
+        })
+    }
+}
+
+struct PublicDns {
+    inner: Arc<dyn Resolve>,
+}
+impl Default for PublicDns {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(SystemDns),
+        }
+    }
+}
+impl Resolve for PublicDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            let addresses: Vec<_> = inner.resolve(name).await?.collect();
             if addresses.is_empty() || addresses.iter().any(|a| !public_ip(a.ip())) {
                 return Err(std::io::Error::other("non-public upstream DNS address").into());
             }
@@ -59,6 +84,7 @@ pub(crate) fn validate(url: &Url, origin: Option<&Url>) -> Result<()> {
             "non-public upstream address"
         );
     } else {
+        let host = host.trim_end_matches('.');
         ensure!(
             host != "localhost" && !host.ends_with(".localhost"),
             "local upstream host"
@@ -85,7 +111,7 @@ pub(crate) fn client(read: Duration, origin: Option<&Url>, redirects: bool) -> R
     });
     Ok(Client::builder()
         .no_proxy()
-        .dns_resolver(Arc::new(PublicDns))
+        .dns_resolver(Arc::new(PublicDns::default()))
         .redirect(policy)
         .connect_timeout(Duration::from_secs(5))
         .read_timeout(read)
@@ -98,47 +124,162 @@ pub(crate) fn client(read: Duration, origin: Option<&Url>, redirects: bool) -> R
 /// egress proxies are common), but applies the same DNS / redirect guarding so a
 /// compromised mirror cannot bounce the request into the local network.
 /// `read` is again a stall timeout, never a total deadline.
-pub(crate) fn forwarding_client(read: Duration) -> Result<Client> {
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 10 {
-            return attempt.error("too many redirects");
-        }
-        let same_origin = attempt
-            .previous()
-            .first()
-            .is_some_and(|first| first.origin() == attempt.url().origin());
-        if same_origin || validate(attempt.url(), None).is_ok() {
-            attempt.follow()
-        } else {
-            attempt.error("blocked upstream redirect")
-        }
-    });
-    let mut builder = Client::builder().redirect(policy);
-    // When an egress proxy is configured the proxy host itself is usually an
-    // internal name that our public resolver cannot resolve, and the proxy is
-    // the component doing the outbound connection; pinning DNS there would
-    // break corporate networks without adding SSRF protection.
-    if !proxy_configured() {
-        builder = builder.dns_resolver(Arc::new(PublicDns));
-    }
-    Ok(builder
-        .connect_timeout(Duration::from_secs(5))
-        .read_timeout(read)
-        .pool_idle_timeout(Duration::from_secs(60))
-        .build()?)
+pub(crate) fn forwarding_client(read: Duration) -> Result<ForwardingClient> {
+    ForwardingClient::new(read)
 }
 
-fn proxy_configured() -> bool {
-    [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ]
-    .iter()
-    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct ProxyKey {
+    uri: String,
+    auth: Option<reqwest::header::HeaderValue>,
+    redirects: bool,
+}
+
+/// Use the official proxy matcher (the same infrastructure reqwest uses).
+/// A request which actually bypasses a proxy always uses PublicDns. A proxied
+/// download pins its chosen egress proxy through redirects; it cannot silently
+/// turn into an unguarded direct connection on a later NO_PROXY match.
+#[derive(Clone)]
+pub(crate) struct ForwardingClient {
+    matcher: Arc<hyper_util::client::proxy::matcher::Matcher>,
+    direct: Client,
+    direct_no_redirect: Client,
+    proxies: Arc<Mutex<HashMap<ProxyKey, Client>>>,
+    read: Duration,
+    #[cfg(test)]
+    test_client: Option<Client>,
+}
+
+fn forwarding_policy(redirects: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if !redirects {
+            return attempt.stop();
+        }
+        if attempt.previous().len() >= 10
+            || validate(attempt.url(), attempt.previous().first()).is_err()
+        {
+            return attempt.error("blocked upstream redirect");
+        }
+        attempt.follow()
+    })
+}
+
+impl ForwardingClient {
+    fn new(read: Duration) -> Result<Self> {
+        let build = |redirects| -> Result<Client> {
+            Ok(Client::builder()
+                .no_proxy()
+                .dns_resolver(Arc::new(PublicDns::default()))
+                .redirect(forwarding_policy(redirects))
+                .connect_timeout(Duration::from_secs(5))
+                .read_timeout(read)
+                .pool_idle_timeout(Duration::from_secs(60))
+                .build()?)
+        };
+        Ok(Self {
+            matcher: Arc::new(hyper_util::client::proxy::matcher::Matcher::from_system()),
+            direct: build(true)?,
+            direct_no_redirect: build(false)?,
+            proxies: Arc::new(Mutex::new(HashMap::new())),
+            read,
+            #[cfg(test)]
+            test_client: None,
+        })
+    }
+
+    pub(crate) fn request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        redirects: bool,
+    ) -> Result<reqwest::RequestBuilder> {
+        let target = Url::parse(url).map_err(|_| anyhow::anyhow!("invalid upstream URL"))?;
+        // Numeric loopback is an explicit trusted configuration/test origin;
+        // remote lists and /gh input separately reject such origins.
+        validate(&target, Some(&target))?;
+        #[cfg(test)]
+        if let Some(client) = &self.test_client {
+            return Ok(client.request(method, target));
+        }
+        let uri: hyper::Uri = target.as_str().parse()?;
+        // Only the canonical upstream may use the user's trusted egress proxy.
+        // Community mirrors (including their redirects) never get access to
+        // enterprise proxy DNS / internal-network routing.
+        let trusted_origin = target.port_or_known_default() == Some(443)
+            && target
+                .host_str()
+                .and_then(crate::gateway::github::github_host)
+                .is_some();
+        let selected = trusted_origin
+            .then(|| self.matcher.intercept(&uri))
+            .flatten();
+        let client = if let Some(proxy) = selected {
+            let key = ProxyKey {
+                uri: proxy.uri().to_string(),
+                auth: proxy.basic_auth().cloned(),
+                redirects,
+            };
+            let mut clients = self
+                .proxies
+                .lock()
+                .map_err(|_| anyhow::anyhow!("proxy cache poisoned"))?;
+            if let Some(client) = clients.get(&key) {
+                client.clone()
+            } else {
+                let mut configured = reqwest::Proxy::all(&key.uri)?;
+                if let Some(auth) = &key.auth {
+                    configured = configured.custom_http_auth(auth.clone());
+                }
+                let client = Client::builder()
+                    .proxy(configured)
+                    .redirect(forwarding_policy(redirects))
+                    .connect_timeout(Duration::from_secs(5))
+                    .read_timeout(self.read)
+                    .pool_idle_timeout(Duration::from_secs(60))
+                    .build()?;
+                clients.insert(key, client.clone());
+                client
+            }
+        } else if redirects {
+            self.direct.clone()
+        } else {
+            self.direct_no_redirect.clone()
+        };
+        Ok(client.request(method, target))
+    }
+
+    pub(crate) fn get(&self, url: &str, redirects: bool) -> Result<reqwest::RequestBuilder> {
+        self.request(reqwest::Method::GET, url, redirects)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(client: Client) -> Self {
+        let mut result = Self::new(Duration::from_secs(60)).unwrap();
+        result.test_client = Some(client);
+        result
+    }
+
+    #[cfg(test)]
+    fn with_dns_for_tests(mut self, resolver: Arc<dyn Resolve>) -> Self {
+        for redirects in [false, true] {
+            let client = Client::builder()
+                .no_proxy()
+                .dns_resolver(Arc::new(PublicDns {
+                    inner: resolver.clone(),
+                }))
+                .redirect(forwarding_policy(redirects))
+                .connect_timeout(Duration::from_secs(1))
+                .read_timeout(self.read)
+                .build()
+                .unwrap();
+            if redirects {
+                self.direct = client;
+            } else {
+                self.direct_no_redirect = client;
+            }
+        }
+        self
+    }
 }
 
 pub(crate) async fn bounded_bytes(
@@ -146,7 +287,11 @@ pub(crate) async fn bounded_bytes(
     limit: usize,
 ) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         ensure!(
             bytes.len().saturating_add(chunk.len()) <= limit,
             "upstream response too large"
@@ -157,77 +302,9 @@ pub(crate) async fn bounded_bytes(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn rejects_private_literal_and_redirect_destinations() {
-        for host in [
-            "127.0.0.1",
-            "10.0.0.1",
-            "169.254.169.254",
-            "192.168.1.1",
-            "localhost",
-            "[::1]",
-            "[::ffff:127.0.0.1]",
-            "[fc00::1]",
-            "[fe80::1]",
-            "[ff02::1]",
-            "[::ffff:10.0.0.1]",
-        ] {
-            assert!(
-                validate(&Url::parse(&format!("https://{host}/token")).unwrap(), None).is_err(),
-                "{host}"
-            );
-        }
-        assert!(validate(&Url::parse("http://example.com/token").unwrap(), None).is_err());
-        assert!(validate(&Url::parse("https://example.com/token").unwrap(), None).is_ok());
-        let origin = Url::parse("http://127.0.0.1:1234/v2/").unwrap();
-        assert!(validate(&origin.join("/token").unwrap(), Some(&origin)).is_ok());
-        assert!(validate(
-            &Url::parse("http://127.0.0.1:1235/token").unwrap(),
-            Some(&origin)
-        )
-        .is_err());
-    }
-    #[tokio::test]
-    async fn redirects_cannot_escape_explicit_local_origin() {
-        use hyper::{server::conn::http1, service::service_fn, Request, Response};
-        use hyper_util::rt::TokioIo;
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let url = Url::parse(&format!("http://{}/token", listener.local_addr().unwrap())).unwrap();
-        let task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            http1::Builder::new()
-                .serve_connection(
-                    TokioIo::new(stream),
-                    service_fn(|_: Request<hyper::body::Incoming>| async {
-                        Ok::<_, std::convert::Infallible>(
-                            Response::builder()
-                                .status(302)
-                                .header("location", "http://127.0.0.1:1/private")
-                                .body(http_body_util::Full::new(bytes::Bytes::new()))
-                                .unwrap(),
-                        )
-                    }),
-                )
-                .await
-                .unwrap();
-        });
-        assert!(client(Duration::from_secs(2), Some(&url), true)
-            .unwrap()
-            .get(url)
-            .send()
-            .await
-            .is_err());
-        task.await.unwrap();
-    }
-    #[tokio::test]
-    async fn rejects_private_dns_resolution() {
-        assert!(PublicDns
-            .resolve("localhost".parse().unwrap())
-            .await
-            .is_err());
-    }
-}
+#[path = "network_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "network_regression_tests.rs"]
+mod regression_tests;

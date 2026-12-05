@@ -92,3 +92,34 @@ fn open_requires_a_running_gateway_without_printing_credentials() {
     assert!(!String::from_utf8_lossy(&output.stdout).contains("token="));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("token="));
 }
+
+#[test]
+fn doctor_redacts_credentials_in_existing_git_proxy_configuration() {
+    let home = tempfile::tempdir().unwrap();
+    let git_config = home.path().join("gitconfig");
+    let result = Command::new("git")
+        .args(["config", "--file"])
+        .arg(&git_config)
+        .args([
+            "http.https://github.com.proxy",
+            "http://review-user:dummy-doctor-password@127.0.0.1:1234/?token=dummy-doctor-token",
+        ])
+        .status()
+        .unwrap();
+    assert!(result.success());
+    let output = Command::new(env!("CARGO_BIN_EXE_dev-accel"))
+        .arg("doctor")
+        .env("DEV_ACCEL_HOME", home.path())
+        .env("GIT_CONFIG_GLOBAL", git_config)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("http://127.0.0.1:1234/"));
+    for secret in ["review-user", "dummy-doctor-password", "dummy-doctor-token"] {
+        assert!(
+            !stdout.contains(secret),
+            "doctor must not print stored proxy credentials"
+        );
+    }
+}

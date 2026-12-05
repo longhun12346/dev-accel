@@ -20,7 +20,7 @@ http-auth = { version = "0.1", default-features = false }
 ring = "0.17"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-proxy-system"] }
 open = "5"
 rand = "0.8"
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
@@ -34,9 +34,14 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ip_network = "0.4.1"
+time = "0.3"
+rust-ini = "0.21"
+which = "8"
+subtle = "2"
 
 [dev-dependencies]
 x509-parser = { version = "0.16", features = ["verify"] }
+hyper = { version = "1", features = ["client"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 shlex = "1"
@@ -49,6 +54,7 @@ winit = { version = "0.30", default-features = false }
 tray-icon = { version = "0.27", default-features = false }
 image = { version = "0.25", default-features = false, features = ["ico"] }
 libc = "0.2"
+libproc = "0.14"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 shlex = "1"
