@@ -1,12 +1,12 @@
 # 预发布流程
 
-1. PR 通过 Windows、Linux、macOS arm64/x86_64、RustSec 和 CodeQL 检查；解决所有 review 评论后合并 main。
-2. Cargo.toml 版本必须与 Tag 去掉 `v` 后完全一致，例如 `0.1.0-preview.2`。
-3. 从 main 提交创建 annotated Tag 并推送。Release 工作流验证 Tag 提交属于 main，重新测试并构建四平台产物。
+1. PR 通过 Windows、Linux、macOS arm64/x86_64、DOM/浏览器 E2E、覆盖率、MSRV、RustSec 和 CodeQL 检查；解决所有 review 评论后合并 main。
+2. Cargo.toml 和 Cargo.lock 中的项目版本必须与 Tag 去掉 `v` 后完全一致，例如 `0.1.0-preview.4`；同步更新 `docs/release-notes.md`，说明本次变化与已知限制。
+3. 等待 main 上该提交的 CI 和 Security 全部通过，再创建 annotated Tag 并推送。Release 工作流验证 Tag 提交属于 main，使用与 CI 一致的 Node/Go/Python 环境重新测试并构建四平台产物，Go 用例必须使用真实 SDK。
 4. 仓库维护者在 GitHub 的 `release` 环境审批发布。含 `-` 的版本自动标记为 prerelease，不设为 latest。
 5. 发布后下载四平台包和 SHA256SUMS.txt，逐项验证。不要重写已发布 Tag；有问题发布下一预览版本。
 
-main 已启用状态检查、PR、对话解决和禁止强推门禁。Actions 权限限制为只读默认、固定 SHA 和指定维护者 Action。Dependabot 每周更新 Cargo / Actions，开启漏洞告警与自动安全修复。
+main 已启用状态检查、PR、对话解决和禁止强推门禁。Actions 权限限制为只读默认、固定 SHA 和指定维护者 Action。Dependabot 每周更新 Cargo / Actions / npm，开启漏洞告警与自动安全修复。
 
 CodeQL 上传成功不等于没有告警。Security 工作流等待 GitHub 完成分析，并通过官方 API 检查当前 ref 的 high/critical 告警；Release 上传前再次检查 main 上发布提交的已完成分析，缺少分析或存在 high/critical 告警均阻断。启动及单实例输出不打印控制台 Token，`dev-accel open` 从当前用户 runtime.json 打开认证控制台。
 
