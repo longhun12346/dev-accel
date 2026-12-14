@@ -1,5 +1,6 @@
 pub mod builtins;
 pub mod ecosystem;
+pub mod github_ip;
 pub mod model;
 pub(crate) mod network;
 pub mod probe;

@@ -17,6 +17,19 @@ const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
 const RUN_VALUE_NAME: &str = "dev-accel";
 
+/// GitHub 直连选路策略
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubIpRouting {
+    /// 仅在直连探活出现 dns/tcp/tls 失败时介入，正常情况与旧版本行为一致
+    #[default]
+    Auto,
+    /// 完全关闭，只用系统 DNS
+    Off,
+    /// 始终选路（怀疑解析被污染但直连偶发可用时用）
+    Always,
+}
+
 /// 用户持久化偏好（保存于 `%LOCALAPPDATA%\dev-accel\config.json`）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UserConfig {
@@ -32,6 +45,9 @@ pub struct UserConfig {
     /// 可选的远程候选池 JSON 地址（支持自举通过可用 GitHub 加速源拉取）
     #[serde(default)]
     pub remote_mirrors_url: Option<String>,
+    /// GitHub 直连选路策略（auto / off / always）
+    #[serde(default)]
+    pub github_ip_routing: GithubIpRouting,
 }
 
 pub fn default_config_path() -> PathBuf {
