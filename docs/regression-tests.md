@@ -108,9 +108,15 @@ CI 新增独立 Windows coverage job、JSON/HTML artifact 与门槛，浏览器 
 | R9 / P2 元数据总截止时间 | manifest 持续每 2 秒到达数据仍必须遵守总体探测预算 | `regression_registry_metadata_has_an_overall_deadline` |
 | R10 / P2 PID 身份 | Linux 旧快照 start time 不匹配：离线恢复、启动恢复；活着的无关 PID 不能被 runtime 当作网关 | `regression_offline_restore_uses_pid_and_start_time`、`regression_startup_recovers_a_snapshot_with_a_reused_pid`、`regression_stale_runtime_does_not_identify_an_unrelated_live_process_as_gateway` |
 | R11 / P2 平台开关禁用 | 在真实 jsdom DOM 中执行内置 HTML/JS，刷新后不支持的 PAC/自启动仍禁用 | `tests/web/dashboard.test.cjs` 的两项 `regression:` 用例 |
+| R12 / P2 GitHub 直连选路 | 白名单门禁（非白名单 host 与 `api.github.com` 永不 pin）、`off/auto/always` 三种模式门禁、`invalidate` 清 pin 并进入选路、种子 IP 必须公网且只覆盖白名单、DoH 只取 A 记录、排序键偏好首包、stale 标记与 `is_routing_failure` 类别识别 | `core::github_ip::tests::*`（12 项） |
 
 原先断言“镜像 404 是权威结果”的单元测试已替换为正确的容灾契约，而非同时保留互相冲突的
 两个测试。
+
+R12 的覆盖边界需要说明：`IpRouter::measure()` 依赖真实 TLS 握手，暂时没有本地 fixture，
+因此单测覆盖的是**门禁与决策逻辑**（白名单、模式、去重、排序、失效），不覆盖实测本身。
+`core/github_ip.rs` 因此**未**纳入 `scripts/check-coverage.py` 的 `CRITICAL` 集合（要求单文件
+行覆盖 ≥70% 且关键集合 ≥80%）；待补出本地 TLS fixture 后再提门禁，避免用无意义断言刷覆盖率。
 
 ## 正向对照
 
