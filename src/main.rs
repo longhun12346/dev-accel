@@ -203,7 +203,11 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{e}。请在登录会话运行 dev-accel restore 后重试。"))?;
     }
 
-    let prober = Prober::new(Duration::from_secs(8))?;
+    // GitHub 直连选路：配置只在启动时读一次，改动需重启生效
+    let ip_router = dev_accel::core::github_ip::IpRouter::new(
+        UserConfig::load_or_default(&default_config_path()).github_ip_routing,
+    );
+    let prober = Prober::new_with_router(Duration::from_secs(8), Some(ip_router))?;
     let nodes = load_merged_nodes(default_nodes());
     let scheduler = Arc::new(Scheduler::new(nodes, prober));
 

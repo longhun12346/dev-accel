@@ -120,6 +120,16 @@ impl Scheduler {
                 || probe.throughput_bps.unwrap_or(0) >= DIRECT_RELEASE_MIN_BPS)
     }
 
+    /// 直连选路器：未启用选路时返回 `None`，网关据此保持旧行为
+    pub(crate) fn ip_router(&self) -> Option<std::sync::Arc<crate::core::github_ip::IpRouter>> {
+        self.prober.ip_router()
+    }
+
+    pub(crate) async fn ip_status(&self) -> Option<Vec<crate::core::github_ip::PinView>> {
+        let router = self.ip_router()?;
+        Some(router.status().await)
+    }
+
     pub async fn mark_direct_unavailable(&self, cap: Capability) {
         self.direct.write().await.remove(&cap);
     }

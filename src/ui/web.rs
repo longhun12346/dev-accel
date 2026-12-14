@@ -221,6 +221,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
           <div>系统 PAC：<code id="diag-pac">-</code></div>
           <div>Git 代理：<code id="diag-git">-</code></div>
           <div>运行日志：<code id="diag-log">-</code></div>
+          <div>GitHub 选路：<code id="diag-ip-route">未启用</code></div>
         </div>
       </div>
 
@@ -590,6 +591,23 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       unprobed: '待测速',
     };
 
+    // 选路结果只做展示：域名、IP、来源、首包耗时；无 pin 时说明仍走系统 DNS
+    function describeIpRoute(pins) {
+      if (!Array.isArray(pins) || !pins.length) return '未启用（走系统 DNS）';
+      return pins
+        .map(pin => `${pin.host} → ${pin.ip}（${pin.source}，首包 ${pin.first_byte_ms} ms${pin.stale ? '，已过期' : ''}）`)
+        .join('；');
+    }
+
+    function renderIpRoute(pins) {
+      const el = document.getElementById('diag-ip-route');
+      if (!el) return;
+      el.textContent = describeIpRoute(pins);
+      el.title = Array.isArray(pins) && pins.length
+        ? pins.map(pin => `${pin.host}: 建连 ${pin.connect_ms} ms，首包 ${pin.first_byte_ms} ms，${pin.age_secs}s 前测量`).join('\n')
+        : '';
+    }
+
     function describeReason(reason) {
       return reason ? (REASON_LABELS[reason] || reason) : '';
     }
@@ -704,6 +722,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       document.getElementById('diag-winget').parentElement.hidden = platform.winget === false;
 
 
+      renderIpRoute(stateData.github_ip);
       const directBadge = document.getElementById('direct-badge');
       const direct = (stateData.direct_capabilities || []).join('、');
       directBadge.textContent = direct ? `直连优先 · ${direct}` : '镜像优先';

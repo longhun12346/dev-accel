@@ -115,7 +115,10 @@ impl GatewayServer {
         let traffic = Arc::new(TrafficLog::new());
         // Stall timeout (60 s of no bytes), not a total deadline: a 1 GiB release
         // asset legitimately takes longer than a couple of minutes to stream.
-        let http_client = crate::core::network::forwarding_client(Duration::from_secs(60))?;
+        let http_client = crate::core::network::forwarding_client_with_router(
+            Duration::from_secs(60),
+            scheduler.ip_router(),
+        )?;
         let ca_dir = default_app_data_dir().join("ca");
         let ca = LocalCaBundle::load_or_generate(&ca_dir)?;
         let tls_cache = Arc::new(TlsCertCache::new(ca));
@@ -333,6 +336,7 @@ impl GatewayServer {
             }
         }
         let direct_preferred = direct_capabilities.contains(&Capability::GithubRaw.as_str());
+        let github_ip = self.scheduler.ip_status().await;
         let payload = serde_json::json!({
             "capabilities": caps,
             "ecosystems": ecosystems,
@@ -340,7 +344,8 @@ impl GatewayServer {
             "traffic": traffic,
             "direct_github_ms": direct_github_ms,
             "direct_capabilities": direct_capabilities,
-            "direct_preferred": direct_preferred
+            "direct_preferred": direct_preferred,
+            "github_ip": github_ip
         });
         json_response(StatusCode::OK, payload)
     }
@@ -727,6 +732,35 @@ impl GatewayServer {
                         }
                         Err((_, reason)) => {
                             self.scheduler.mark_direct_unavailable(cap).await;
+                            // 解析/连接/TLS 类失败通常是"这个 IP 不行"，重选一次再试，
+                            // 仍失败才进镜像池。失败不计入节点账，只作直连诊断。
+                            if let Some(router) = self.scheduler.ip_router() {
+                                if crate::core::github_ip::is_routing_failure(&reason) {
+                                    router.invalidate(host);
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    if let Ok(resp) = self
+                                        .try_forward(
+                                            method,
+                                            target_url,
+                                            headers,
+                                            body_bytes.clone(),
+                                        )
+                                        .await
+                                    {
+                                        self.traffic
+                                            .push(
+                                                method.as_str(),
+                                                target_url,
+                                                "DIRECT",
+                                                false,
+                                                resp.status().as_u16(),
+                                                "direct-rerouted",
+                                            )
+                                            .await;
+                                        return Self::routed(resp, "DIRECT");
+                                    }
+                                }
+                            }
                             direct_failure = Some(reason);
                         }
                     }
@@ -889,10 +923,10 @@ impl GatewayServer {
         }
         builder = builder.body(body);
 
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| (None, format!("send-err: {}", e.without_url())))?;
+        let resp = builder.send().await.map_err(|e| {
+            let (kind, detail) = crate::core::probe::describe_transport_error(&e);
+            (None, format!("{kind}: {detail}"))
+        })?;
 
         let status = resp.status();
         if download && (status.as_u16() == 429 || status.is_server_error()) {
