@@ -71,6 +71,7 @@ cargo run -- restore
 - 操作日志和流量日志不记录 URL 查询参数或 userinfo；文件日志最多保留 7 份。
 - 转发链路只做**停滞超时**（连续 60 秒收不到数据才中断），不设总时限，几百 MB 到 GB 级安装包可以正常下完；旧的 120 秒总超时会截断长传输，已移除。
 - 社区镜像及其探针、重定向使用受限 DNS 与逐跳 URL 校验，不继承企业出口代理。GitHub 原站及直连测速可使用系统出口代理；`NO_PROXY` 或协议不匹配时始终回到受限直连客户端。原站下载选中的出口代理在跳转期间保持固定，不会悄悄切换成无地址校验的直连。
+- GitHub 直连选路（`github_ip_routing`，默认 `auto`）只对 5 个白名单域名生效：候选 IP 来自系统 DNS、DoH 与编译期种子，逐个做真实 TLS 握手，**证书仍按原域名校验**，因此被投毒的 IP 无法冒充原站；非白名单域名永远不会被指向自选 IP，选不出可用 IP 时一律回落系统 DNS。怀疑解析被污染但直连偶发可用时可设 `always`，不想用可设 `off`，无需降级版本。
 - 远程候选池（`remote_mirrors_url`）按不可信输入处理：响应体上限 256 KiB、节点数与字段校验、只接受 HTTPS 公网地址并在 DNS 解析后复查；自己维护的本地 `mirrors.json` 属于显式配置，允许指向自建/内网镜像。
 - 控制面只接受 loopback 的 `Host` 与 `Origin`，并校验 128-bit 随机 Token，避免公网页面经 DNS rebinding 驱动本地控制接口。
 - 如果你原本配置了 PAC（公司内网分流等），开启 GitHub 加速会临时接管它：加速期间非 GitHub 域名不再走原 PAC，关闭后按快照还原。控制台会在「系统 PAC」处标注"已临时替换你原有的 PAC"。
@@ -101,7 +102,7 @@ cargo run -- restore
 - `GET /v2/...`：免 MITM Docker Registry v2 反向代理网关（后台统一代持 Token、302 剥离 `Authorization`）
 - `GET/POST /gh/https://github.com/...`：GitHub / Git 公开资产转发入口（自动容灾 + 凭证直连保护）
 - `CONNECT <host>:<port>`：白名单 GitHub 域名使用 `Name Constraints` 本地 CA 透明加速，非白名单域名直接 TCP 透传
-- `GET /health`、`GET /api/status`、`POST /api/probe`（需 `X-Dev-Accel-Token`）
+- `GET /health`、`GET /api/status`（含 `github_ip` 选路快照）、`POST /api/probe`（需 `X-Dev-Accel-Token`）
 
 管理 API 的请求体上限为 64 KiB。公开 Git 请求在 16 MiB 以内可以缓冲并切换镜像，更大或长度未知的请求体会流式直连原站。带额外查询参数的 GitHub 下载也走直连，以保护签名链接。
 

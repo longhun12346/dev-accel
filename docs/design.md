@@ -160,3 +160,64 @@
 - [x] **探活防假阳性与能力细分**：已确认不能仅判 `HTTP 200`，必须校验内容特征/最小字节数，并按 `github-release` / `github-raw` / `git-clone` / `docker-registry` 分别打标与评分。
 - [ ] **Docker WSL2 网络**：待在装有 Docker Desktop 的环境中实测 `127.0.0.1` vs `host.docker.internal` 及 `insecure-registries` 需求。
 - [ ] **远程候选池托管与更新机制**：设计远程 JSON 清单格式与自举刷新方式（通过自身可用加速源拉取）。
+
+### GitHub 直连选路（SNI 选路，已实现）
+
+FastGithub 的思路值得借鉴的部分只有一个观察：**解析被污染时，问题不是「域名不可达」，而是「拿到一组连不上或连错的 IP」**。其余协议层混淆手法（域名前置、ECH、DoH 全接管系统解析）都与本项目「可回滚、不越权」的边界冲突，因此不采用。
+
+**实现位置**：`src/core/github_ip.rs`（选路）、`src/core/network.rs`（`RouteDns`）、`src/gateway/server.rs`（失效重试）。
+
+#### 分层与数据流
+
+```
+reqwest Client
+  └─ PublicDns        ← 「任一地址非公网即拒绝」的既有校验，保持不变
+       └─ RouteDns    ← 本方案新增：命中 pin 就返回固定 IP
+            ├─ IpRouter::pin(host)   → 有 pin
+            └─ SystemDns             → 无 pin（回落）
+```
+
+`RouteDns` 只替换 `PublicDns` 的 `inner`，**不是**另起一套客户端，所以：
+
+- 非白名单域名在 `IpRouter::pin` 首行就被挡掉，任意域名都不会被指向自选 IP；
+- 选路结果同样要过外层 `public_ip` 校验，私网/保留地址不可能被 pin 住；
+- 命中可信出口代理的请求由代理自己解析，完全绕过选路（企业网语义不变）。
+
+#### 候选与实测
+
+| 来源 | 作用 | 备注 |
+| :--- | :--- | :--- |
+| 系统 DNS | 正常情况够用 | 被污染时由实测淘汰 |
+| DoH（1.1.1.1 / AliDNS） | 解析被污染时的旁路 | JSON 格式，4s 超时，并发查询，任一可用即合并 |
+| 编译期种子 `SEED_IPS` | DNS 全灭时兜底 | 随版本发布更新，**不从远程清单加载 IP**，避免远端篡改解析 |
+
+所有候选一律实测，不存在「信任某来源」的捷径：
+
+1. `TcpStream::connect((ip, 443))` 记 `connect_ms`；
+2. 用固定 DNS 的临时 client 发 `GET /`（`Range: bytes=0-32767`）记 `first_byte_ms`（含 TLS 握手与服务端首字节）；
+3. 排序 `connect*0.3 + first_byte*0.7`，吞吐样本 ≥16 KiB 且低于 256 KiB/s 的候选淘汰；
+4. 全灭返回 `None`，调用方回落系统 DNS。
+
+**关键点：证书仍按原域名校验。** 固定 DNS 只影响连接到哪个 IP，SNI 与证书校验仍是 `github.com` 等白名单域名，因此被投毒的 IP 无法冒充原站。这条是本方案不引入新 MITM 风险的底线。
+
+#### 缓存、失效与模式
+
+- TTL 10 分钟，单飞刷新（整轮刷新串行，避免同一 host 并发重复测量）；
+- 重测失败**保留旧 pin 并标 stale**，避免抖动期直接从「固定 IP」掉到「可能被污染的解析」；
+- 请求层遇 `tcp-*` / `tls-*` 失败 → `invalidate(host)` + 退避 50 ms 重试一次，仍失败才进镜像池；这类失败不计入镜像节点账（那是加速站的账）。
+
+`config.json` 的 `github_ip_routing`：
+
+| 值 | 行为 |
+| :--- | :--- |
+| `auto`（默认） | 仅当直连探活出现 `dns-fail` / `tcp-timeout` / `tcp-reset` / `tls-fail` 时介入；直连本就通时完全不参与 |
+| `off` | 完全关闭，回到系统 DNS |
+| `always` | 始终选路（怀疑解析被污染但直连偶发可用时用） |
+
+`/api/status` 的 `github_ip` 字段暴露 `host / ip / source / connect_ms / first_byte_ms / throughput_bps / age_secs / stale`，控制台体检区显示为「github.com → 140.82.x.x（seed，首包 87 ms）」。配置只在启动时读取，改动需重启网关。
+
+#### 已知边界
+
+- `measure()` 依赖真实 TLS 握手，暂无本地 fixture 覆盖，因此单测覆盖的是门禁、去重、排序与失效逻辑，不覆盖实测本身；
+- 种子 IP 会随 GitHub 基础设施漂移而失效，失效只影响「首启兜底」这一条路径，系统 DNS 与 DoH 正常时无关；
+- 选路不改变 `RouteDecision` 的判定顺序，只影响「直连这一步走哪个 IP」。
