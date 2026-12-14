@@ -8,10 +8,12 @@ use reqwest::{
 };
 use std::{
     collections::HashMap,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+use super::github_ip::IpRouter;
 
 fn public_ip(ip: IpAddr) -> bool {
     let ip = match ip {
@@ -45,6 +47,15 @@ impl Default for PublicDns {
         }
     }
 }
+impl PublicDns {
+    /// 白名单 GitHub 域名优先走选路得到的固定 IP，其余域名仍走系统 DNS。
+    /// 外层 `public_ip` 校验保持不变，选路结果同样要过这一关。
+    fn routed(router: Arc<IpRouter>) -> Self {
+        Self {
+            inner: Arc::new(RouteDns { router }),
+        }
+    }
+}
 impl Resolve for PublicDns {
     fn resolve(&self, name: Name) -> Resolving {
         let inner = self.inner.clone();
@@ -54,6 +65,29 @@ impl Resolve for PublicDns {
                 return Err(std::io::Error::other("non-public upstream DNS address").into());
             }
             Ok(Box::new(addresses.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// 选路解析器：命中 pin 就用固定 IP，否则原样交回系统 DNS。
+///
+/// 只替换 `PublicDns` 的 `inner`，所以"任一地址非公网即拒绝"的校验
+/// 对选路结果同样生效；非白名单域名在 `IpRouter::pin` 首行就被挡掉。
+struct RouteDns {
+    router: Arc<IpRouter>,
+}
+
+impl Resolve for RouteDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        let router = self.router.clone();
+        let fallback = SystemDns;
+        Box::pin(async move {
+            if let Some(ip) = router.pin(name.as_str()).await {
+                // 端口由 reqwest 的 connector 按 URL 补齐，这里与 SystemDns 保持一致
+                let addr = SocketAddr::new(ip, 0);
+                return Ok(Box::new(std::iter::once(addr)) as Addrs);
+            }
+            fallback.resolve(name).await
         })
     }
 }
@@ -99,6 +133,16 @@ pub(crate) fn validate(url: &Url, origin: Option<&Url>) -> Result<()> {
 /// total request deadline: large layer / asset downloads legitimately take
 /// minutes, and a total deadline would cut the stream mid-transfer.
 pub(crate) fn client(read: Duration, origin: Option<&Url>, redirects: bool) -> Result<Client> {
+    client_with_router(read, origin, redirects, None)
+}
+
+/// 同 [`client`]，但可以挂上 GitHub 选路解析器（镜像与仓库仍走系统 DNS）
+pub(crate) fn client_with_router(
+    read: Duration,
+    origin: Option<&Url>,
+    redirects: bool,
+    router: Option<Arc<IpRouter>>,
+) -> Result<Client> {
     let origin = origin.cloned();
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if !redirects {
@@ -109,13 +153,16 @@ pub(crate) fn client(read: Duration, origin: Option<&Url>, redirects: bool) -> R
         }
         attempt.follow()
     });
-    Ok(Client::builder()
+    let builder = Client::builder()
         .no_proxy()
-        .dns_resolver(Arc::new(PublicDns::default()))
         .redirect(policy)
         .connect_timeout(Duration::from_secs(5))
-        .read_timeout(read)
-        .build()?)
+        .read_timeout(read);
+    let builder = match router {
+        Some(router) => builder.dns_resolver(Arc::new(PublicDns::routed(router))),
+        None => builder.dns_resolver(Arc::new(PublicDns::default())),
+    };
+    Ok(builder.build()?)
 }
 
 /// GitHub forwarding client (MITM + `/gh/` entry).
@@ -125,7 +172,16 @@ pub(crate) fn client(read: Duration, origin: Option<&Url>, redirects: bool) -> R
 /// compromised mirror cannot bounce the request into the local network.
 /// `read` is again a stall timeout, never a total deadline.
 pub(crate) fn forwarding_client(read: Duration) -> Result<ForwardingClient> {
-    ForwardingClient::new(read)
+    forwarding_client_with_router(read, None)
+}
+
+/// 同 [`forwarding_client`]，挂上 GitHub 选路解析器。
+/// 命中可信出口代理的请求仍然完全绕过它（代理自己做解析）。
+pub(crate) fn forwarding_client_with_router(
+    read: Duration,
+    router: Option<Arc<IpRouter>>,
+) -> Result<ForwardingClient> {
+    ForwardingClient::new(read, router)
 }
 
 #[derive(Clone, Eq, PartialEq, Hash)]
@@ -165,16 +221,21 @@ fn forwarding_policy(redirects: bool) -> reqwest::redirect::Policy {
 }
 
 impl ForwardingClient {
-    fn new(read: Duration) -> Result<Self> {
+    fn new(read: Duration, router: Option<Arc<IpRouter>>) -> Result<Self> {
         let build = |redirects| -> Result<Client> {
-            Ok(Client::builder()
+            let builder = Client::builder()
                 .no_proxy()
-                .dns_resolver(Arc::new(PublicDns::default()))
                 .redirect(forwarding_policy(redirects))
                 .connect_timeout(Duration::from_secs(5))
                 .read_timeout(read)
-                .pool_idle_timeout(Duration::from_secs(60))
-                .build()?)
+                .pool_idle_timeout(Duration::from_secs(60));
+            let builder = match &router {
+                Some(router) => {
+                    builder.dns_resolver(Arc::new(PublicDns::routed(Arc::clone(router))))
+                }
+                None => builder.dns_resolver(Arc::new(PublicDns::default())),
+            };
+            Ok(builder.build()?)
         };
         Ok(Self {
             matcher: Arc::new(hyper_util::client::proxy::matcher::Matcher::from_system()),
@@ -254,7 +315,7 @@ impl ForwardingClient {
 
     #[cfg(test)]
     pub(crate) fn for_tests(client: Client) -> Self {
-        let mut result = Self::new(Duration::from_secs(60)).unwrap();
+        let mut result = Self::new(Duration::from_secs(60), None).unwrap();
         result.test_client = Some(client);
         result
     }

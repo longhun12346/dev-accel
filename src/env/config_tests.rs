@@ -59,6 +59,7 @@ fn test_user_config_roundtrip() {
         enabled_ecosystems: HashSet::new(),
         public_git_repositories: HashSet::new(),
         remote_mirrors_url: Some("https://example.com/mirrors.json".into()),
+        github_ip_routing: crate::env::config::GithubIpRouting::Always,
     };
     cfg.enabled_ecosystems.insert("npm".into());
     cfg.save_to(&tmp).unwrap();

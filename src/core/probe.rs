@@ -1,6 +1,10 @@
+use super::github_ip::IpRouter;
 use crate::core::model::{Capability, MirrorNode, ProbeOutcome};
 use reqwest::Client;
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const PROBE_RELEASE_URL: &str =
     "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-windows-amd64.exe";
@@ -14,19 +18,34 @@ pub struct Prober {
     client: super::network::ForwardingClient,
     no_redirect_client: Client,
     timeout: Duration,
+    /// 直连探活结果决定是否启用 GitHub 选路（`auto` 模式）
+    router: Option<Arc<IpRouter>>,
 }
 
 impl Prober {
     pub fn new(timeout: Duration) -> anyhow::Result<Self> {
-        let client = super::network::forwarding_client(timeout)?;
+        Self::new_with_router(timeout, None)
+    }
 
-        let no_redirect_client = super::network::client(timeout, None, false)?;
+    /// 带上选路解析器构造：直连探针本身也走选路，测出来的才是真实可用性
+    pub fn new_with_router(
+        timeout: Duration,
+        router: Option<Arc<IpRouter>>,
+    ) -> anyhow::Result<Self> {
+        let client = super::network::forwarding_client_with_router(timeout, router.clone())?;
+        let no_redirect_client =
+            super::network::client_with_router(timeout, None, false, router.clone())?;
 
         Ok(Self {
             client,
             no_redirect_client,
             timeout,
+            router,
         })
+    }
+
+    pub(crate) fn ip_router(&self) -> Option<Arc<IpRouter>> {
+        self.router.clone()
     }
 
     pub async fn probe(&self, node: &MirrorNode, cap: Capability) -> ProbeOutcome {
@@ -60,7 +79,29 @@ impl Prober {
             self.probe_github_raw("DIRECT", PROBE_RAW_URL),
             self.probe_git_clone("DIRECT", PROBE_GIT_REFS_URL),
         );
-        [release, raw, git]
+        let outcomes = [release, raw, git];
+        self.observe_direct(&outcomes);
+        outcomes
+    }
+
+    /// 直连出现解析/连接/TLS 类失败时启用选路；三项都通就退回系统 DNS。
+    ///
+    /// 只有 `auto` 模式受这里影响，`off` 与 `always` 由 `IpRouter` 自己决定。
+    fn observe_direct(&self, outcomes: &[ProbeOutcome; 3]) {
+        let Some(router) = &self.router else {
+            return;
+        };
+        if router.mode() != crate::env::config::GithubIpRouting::Auto {
+            return;
+        }
+        if outcomes
+            .iter()
+            .any(|o| o.reason.as_deref().is_some_and(engages_routing))
+        {
+            router.engage();
+        } else if outcomes.iter().all(|o| o.ok) {
+            router.disengage();
+        }
     }
 
     /// 探活 GitHub Release：通过 256KB Range 请求同时校验 PE 文件头 (`MZ`) 与真实下载吞吐速率
@@ -547,8 +588,22 @@ fn classify_markers(lower: &str, timeout: bool, connect: bool, body: bool) -> &'
     }
 }
 
+/// 供网关转发出错时标注原因：稳定的短码 + 已脱敏的错误链
+pub(crate) fn describe_transport_error(e: &reqwest::Error) -> (&'static str, String) {
+    let (kind, detail) = classify_error(e);
+    (kind, detail.unwrap_or_default())
+}
+
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
+}
+
+/// 这些失败说明"拿到的地址可能有问题"，值得让选路试一次
+fn engages_routing(reason: &str) -> bool {
+    matches!(
+        reason,
+        "dns-fail" | "tcp-timeout" | "tcp-reset" | "tls-fail"
+    )
 }
 
 /// 拼接错误链文本，便于判断失败发生在解析、连接还是 TLS 阶段。
