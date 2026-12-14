@@ -404,55 +404,128 @@ async fn registry_probe_authentication_and_manifest_failure_matrix() {
 #[tokio::test]
 async fn request_failures_are_classified_without_echoing_sensitive_urls() {
     isolate!(request_failures_are_classified_without_echoing_sensitive_urls);
+
+    // 端口无人监听：必须落到连接阶段，而不是笼统的 request-err
+    let closed = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
+    let endpoint = format!("https://{closed_addr}");
+    let outcome = Prober::new(Duration::from_secs(3))
+        .unwrap()
+        .probe(
+            &MirrorNode::new("closed", &endpoint, "test", [Capability::GithubRaw]),
+            Capability::GithubRaw,
+        )
+        .await;
+    assert!(!outcome.ok);
+    assert_eq!(
+        outcome.reason.as_deref(),
+        Some("tcp-reset"),
+        "expected a connection-phase failure, got {:?} / {:?}",
+        outcome.reason,
+        outcome.detail
+    );
+    assert!(
+        outcome.detail.as_deref().is_some_and(|d| !d.is_empty()),
+        "classified failures must keep a diagnostic detail"
+    );
+
+    // accept 后立刻断开：TLS 阶段失败
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
-    let endpoint = format!("https://{}", listener.local_addr().unwrap());
-    // Accept then close during TLS negotiation, rather than relying on the
-    // OS/firewall timing of a SYN to an unused port.
+    let tls_endpoint = format!("https://{}", listener.local_addr().unwrap());
     let rejecting = tokio::spawn(async move {
-        while let Ok((socket, _)) = listener.accept().await {
-            drop(socket);
+        use tokio::io::AsyncWriteExt;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let _ = socket.write_all(b"this is not a tls handshake\n").await;
+            let _ = socket.shutdown().await;
         }
     });
-    for cap in [
-        Capability::GithubRelease,
-        Capability::GithubRaw,
-        Capability::GitClone,
-        Capability::DockerRegistry,
-    ] {
-        let outcome = Prober::new(Duration::from_secs(2))
-            .unwrap()
-            .probe(&MirrorNode::new("closed", &endpoint, "test", [cap]), cap)
-            .await;
-        assert!(!outcome.ok);
-        assert_eq!(outcome.reason.as_deref(), Some("connect-err"));
-    }
+    let outcome = Prober::new(Duration::from_secs(3))
+        .unwrap()
+        .probe(
+            &MirrorNode::new("drop", &tls_endpoint, "test", [Capability::GithubRaw]),
+            Capability::GithubRaw,
+        )
+        .await;
+    assert!(!outcome.ok);
+    assert_eq!(
+        outcome.reason.as_deref(),
+        Some("tls-fail"),
+        "expected a TLS-phase failure, got {:?} / {:?}",
+        outcome.reason,
+        outcome.detail
+    );
     rejecting.abort();
+
+    // URL 解析失败：请求阶段
     let error = reqwest::Client::new()
         .get("not a URL")
         .send()
         .await
         .unwrap_err();
-    assert_eq!(short_err(&error), "request-err");
-    struct SlowDns;
-    impl reqwest::dns::Resolve for SlowDns {
-        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
-            Box::pin(async {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                Err(std::io::Error::other("fixture timeout").into())
-            })
-        }
+    assert_eq!(classify_error(&error).0, "request-err");
+}
+
+/// 六个阶段短码必须由稳定文本映射得到，不依赖真实网络时序。
+#[test]
+fn failure_markers_map_to_stable_kinds() {
+    let cases = [
+        (
+            "client error (Connect): dns error: failed to lookup address information",
+            "dns-fail",
+        ),
+        (
+            "client error (Connect): invalid peer certificate: UnknownIssuer",
+            "tls-fail",
+        ),
+        (
+            "client error (Connect): received corrupt message of type InvalidContentType",
+            "tls-fail",
+        ),
+        (
+            "client error (Connect): Connection reset by peer (os error 104)",
+            "tcp-reset",
+        ),
+        (
+            "client error (Connect): Network is unreachable (os error 101)",
+            "tcp-reset",
+        ),
+        ("client error (Connect): something else", "connect-err"),
+    ];
+    for (detail, expected) in cases {
+        assert_eq!(
+            classify_markers(detail, false, true, false),
+            expected,
+            "unexpected classification for {detail}"
+        );
     }
-    let error = reqwest::Client::builder()
-        .no_proxy()
-        .dns_resolver(Arc::new(SlowDns))
-        .timeout(Duration::from_millis(10))
-        .build()
-        .unwrap()
-        .get("https://timeout.invalid/")
+    assert_eq!(classify_markers("", false, false, true), "body-err");
+    assert_eq!(classify_markers("", false, false, false), "request-err");
+    // 超时：连接阶段与已连接阶段必须区分开
+    assert_eq!(classify_markers("", true, true, false), "tcp-timeout");
+    assert_eq!(
+        classify_markers("", true, false, false),
+        "first-byte-timeout"
+    );
+}
+
+#[tokio::test]
+async fn classified_detail_never_echoes_query_or_userinfo() {
+    isolate!(classified_detail_never_echoes_query_or_userinfo);
+    let error = reqwest::Client::new()
+        .get("https://user:secret@127.0.0.1:1/repo?token=hunter2")
+        .timeout(Duration::from_secs(2))
         .send()
         .await
         .unwrap_err();
-    assert_eq!(short_err(&error), "timeout");
+    let (_, detail) = classify_error(&error);
+    let detail = detail.unwrap_or_default();
+    assert!(
+        !detail.contains("hunter2") && !detail.contains("secret"),
+        "diagnostic detail leaked credentials or query: {detail}"
+    );
 }

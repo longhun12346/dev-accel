@@ -81,6 +81,7 @@ async fn proxy_fixture(
             throughput_bps: None,
             status_code: Some(200),
             reason: None,
+            detail: None,
         })
         .await;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

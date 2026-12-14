@@ -12,6 +12,7 @@ async fn direct_preference_uses_its_own_probe_and_release_bandwidth() {
         throughput_bps: None,
         status_code: Some(200),
         reason: None,
+        detail: None,
     };
     let mut release = ProbeOutcome {
         capability: Capability::GithubRelease,
@@ -69,6 +70,7 @@ async fn status_snapshot_includes_direct_probe_results() {
                 throughput_bps: Some(DIRECT_RELEASE_MIN_BPS),
                 status_code: Some(206),
                 reason: None,
+                detail: None,
             },
             ProbeOutcome {
                 node_id: "DIRECT".into(),
@@ -78,6 +80,7 @@ async fn status_snapshot_includes_direct_probe_results() {
                 throughput_bps: None,
                 status_code: Some(429),
                 reason: Some("rate-limited-429".into()),
+                detail: None,
             },
         ])
         .await;
@@ -149,6 +152,7 @@ async fn test_group_diversity_and_cooldown() {
                     throughput_bps: None,
                     status_code: Some(200),
                     reason: None,
+                    detail: None,
                 },
                 0,
                 now,
@@ -276,6 +280,7 @@ async fn direct_latency_disappears_when_the_raw_probe_fails_or_is_invalidated() 
         throughput_bps: None,
         status_code: Some(200),
         reason: None,
+        detail: None,
     };
     scheduler.record_direct_probes([probe.clone()]).await;
     assert_eq!(scheduler.direct_github_ms().await, Some(123));
