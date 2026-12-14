@@ -40,7 +40,10 @@ pub struct DirectStatusView {
     pub throughput_bps: Option<u64>,
     pub preferred: bool,
     pub status_code: Option<u16>,
+    /// 结构化失败原因（`dns-fail` / `tcp-timeout` / `tls-fail` 等）
     pub reason: Option<String>,
+    /// 原始错误链，仅本地诊断用，URL 与 query 已脱敏
+    pub detail: Option<String>,
 }
 
 /// Limits apply to the sampled capability only.
@@ -316,6 +319,7 @@ impl Scheduler {
                         preferred: Self::direct_is_preferred(cap, probe),
                         status_code: probe.status_code,
                         reason: probe.reason.clone(),
+                        detail: probe.detail.clone(),
                     }),
                 }
             })

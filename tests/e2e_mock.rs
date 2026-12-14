@@ -133,6 +133,7 @@ async fn e2e_github_failover_cooldown_and_range_streaming() {
             throughput_bps: Some(500_000),
             status_code: Some(200),
             reason: None,
+            detail: None,
         })
         .await;
     scheduler
@@ -144,6 +145,7 @@ async fn e2e_github_failover_cooldown_and_range_streaming() {
             throughput_bps: Some(400_000),
             status_code: Some(200),
             reason: None,
+            detail: None,
         })
         .await;
 
@@ -266,6 +268,7 @@ async fn e2e_docker_registry_token_and_blob_redirect_strip_auth() {
             throughput_bps: None,
             status_code: Some(200),
             reason: None,
+            detail: None,
         })
         .await;
 
@@ -330,6 +333,7 @@ async fn e2e_sensitive_auth_never_leaks_to_public_mirror() {
                 throughput_bps: None,
                 status_code: Some(200),
                 reason: None,
+                detail: None,
             })
             .await;
     }
@@ -517,6 +521,7 @@ async fn e2e_forward_preserves_content_encoding() {
             throughput_bps: None,
             status_code: Some(200),
             reason: None,
+            detail: None,
         })
         .await;
 
@@ -594,6 +599,7 @@ async fn e2e_forward_preserves_download_semantics() {
                 throughput_bps: Some(1_000_000),
                 status_code: Some(200),
                 reason: None,
+                detail: None,
             })
             .await;
     }
@@ -681,6 +687,7 @@ async fn e2e_cookie_request_never_hits_public_mirror() {
             throughput_bps: Some(9_999_999),
             status_code: Some(200),
             reason: None,
+            detail: None,
         })
         .await;
 
@@ -748,6 +755,7 @@ async fn e2e_never_hits_public_mirror() {
             throughput_bps: None,
             status_code: Some(200),
             reason: None,
+            detail: None,
         })
         .await;
 
@@ -819,6 +827,7 @@ async fn e2e_git_clone_routes_to_mirror() {
             throughput_bps: None,
             status_code: Some(200),
             reason: None,
+            detail: None,
         })
         .await;
 

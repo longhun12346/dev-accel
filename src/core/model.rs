@@ -82,8 +82,10 @@ pub struct ProbeOutcome {
     pub throughput_bps: Option<u64>,
     /// HTTP 状态码（网络超时/连接失败时为 None）
     pub status_code: Option<u16>,
-    /// 失败或异常原因说明（如 `fake-200`, `rate-limited-429`, `timeout`）
+    /// 结构化失败原因（如 `dns-fail`, `tcp-timeout`, `tls-fail`, `rate-limited-429`）
     pub reason: Option<String>,
+    /// 失败原因的原始描述，仅用于本地诊断；URL 已在采集处剔除，不含查询参数或 userinfo
+    pub detail: Option<String>,
 }
 
 /// 节点在某个能力下的运行期健康与评分状态

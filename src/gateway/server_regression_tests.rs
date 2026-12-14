@@ -196,6 +196,7 @@ async fn regression_all_mirror_cache_misses_fall_back_to_origin() {
                 throughput_bps: None,
                 status_code: Some(200),
                 reason: None,
+                detail: None,
             })
             .await;
     }
@@ -246,6 +247,7 @@ async fn verification_checks_the_complete_payload_not_just_http_200() {
                 throughput_bps: None,
                 status_code: Some(200),
                 reason: None,
+                detail: None,
             })
             .await;
         let server = GatewayServer::new(scheduler, 0).unwrap();
@@ -278,6 +280,7 @@ async fn verification_route_is_not_taken_from_a_concurrent_traffic_record() {
             throughput_bps: None,
             status_code: Some(200),
             reason: None,
+            detail: None,
         })
         .await;
     let server = Arc::new(GatewayServer::new(scheduler, 0).unwrap());

@@ -119,6 +119,7 @@ impl Prober {
                                 throughput_bps: Some(bps),
                                 status_code: Some(code),
                                 reason: None,
+                                detail: None,
                             }
                         } else {
                             fail(
@@ -139,7 +140,10 @@ impl Prober {
                     ),
                 }
             }
-            Err(e) => fail(id, Capability::GithubRelease, t0, None, short_err(&e)),
+            Err(e) => {
+                let (kind, detail) = classify_error(&e);
+                fail_detailed(id, Capability::GithubRelease, t0, None, kind, detail)
+            }
         }
     }
 
@@ -183,6 +187,7 @@ impl Prober {
                                 throughput_bps: None,
                                 status_code: Some(code),
                                 reason: None,
+                                detail: None,
                             }
                         } else {
                             fail(
@@ -203,7 +208,10 @@ impl Prober {
                     ),
                 }
             }
-            Err(e) => fail(id, Capability::GithubRaw, t0, None, short_err(&e)),
+            Err(e) => {
+                let (kind, detail) = classify_error(&e);
+                fail_detailed(id, Capability::GithubRaw, t0, None, kind, detail)
+            }
         }
     }
 
@@ -246,6 +254,7 @@ impl Prober {
                                 throughput_bps: None,
                                 status_code: Some(code),
                                 reason: None,
+                                detail: None,
                             }
                         } else {
                             fail(id, Capability::GitClone, t0, Some(code), "invalid-git-refs")
@@ -260,7 +269,10 @@ impl Prober {
                     ),
                 }
             }
-            Err(e) => fail(id, Capability::GitClone, t0, None, short_err(&e)),
+            Err(e) => {
+                let (kind, detail) = classify_error(&e);
+                fail_detailed(id, Capability::GitClone, t0, None, kind, detail)
+            }
         }
     }
 
@@ -296,7 +308,7 @@ impl Prober {
                     Capability::DockerRegistry,
                     t0,
                     None,
-                    short_err(&e),
+                    classify_error(&e).0,
                 )
             }
         };
@@ -399,6 +411,7 @@ impl Prober {
                             throughput_bps: None,
                             status_code: Some(code),
                             reason: None,
+                            detail: None,
                         }
                     }
                     _ => fail(
@@ -410,13 +423,10 @@ impl Prober {
                     ),
                 }
             }
-            Err(e) => fail(
-                &node.id,
-                Capability::DockerRegistry,
-                t0,
-                None,
-                short_err(&e),
-            ),
+            Err(e) => {
+                let (kind, detail) = classify_error(&e);
+                fail_detailed(&node.id, Capability::DockerRegistry, t0, None, kind, detail)
+            }
         }
     }
 }
@@ -447,6 +457,17 @@ fn fail(
     status_code: Option<u16>,
     reason: impl Into<String>,
 ) -> ProbeOutcome {
+    fail_detailed(id, cap, t0, status_code, reason, None)
+}
+
+fn fail_detailed(
+    id: &str,
+    cap: Capability,
+    t0: Instant,
+    status_code: Option<u16>,
+    reason: impl Into<String>,
+    detail: Option<String>,
+) -> ProbeOutcome {
     ProbeOutcome {
         node_id: id.to_string(),
         capability: cap,
@@ -455,17 +476,107 @@ fn fail(
         throughput_bps: None,
         status_code,
         reason: Some(reason.into()),
+        detail,
     }
 }
 
-fn short_err(e: &reqwest::Error) -> String {
-    if e.is_timeout() {
-        "timeout".to_string()
-    } else if e.is_connect() {
-        "connect-err".to_string()
-    } else {
-        "request-err".to_string()
+/// 把 reqwest 传输错误拆成可分辨的阶段，供控制台直接显示"卡在哪一环"。
+///
+/// 返回 `(kind, detail)`：`kind` 是稳定的短码，`detail` 是原始错误链
+/// （URL 与 query 已替换为占位符，不含查询参数与 userinfo）。
+fn classify_error(e: &reqwest::Error) -> (&'static str, Option<String>) {
+    let detail = describe_error(e);
+    let kind = classify_markers(
+        &detail.to_ascii_lowercase(),
+        e.is_timeout(),
+        e.is_connect(),
+        e.is_body() || e.is_decode(),
+    );
+    (kind, Some(detail))
+}
+
+/// 纯函数分类器：用固定的错误文本覆盖全部阶段，避免依赖真实网络时序。
+fn classify_markers(lower: &str, timeout: bool, connect: bool, body: bool) -> &'static str {
+    if timeout {
+        return if connect {
+            "tcp-timeout"
+        } else {
+            "first-byte-timeout"
+        };
     }
+    if connect {
+        if contains_any(
+            lower,
+            &["dns", "lookup", "resolve", "nodename nor servname"],
+        ) {
+            "dns-fail"
+        } else if contains_any(
+            lower,
+            &[
+                "tls",
+                "handshake",
+                "certificate",
+                "invalid peer",
+                "corrupt message",
+                "alert",
+                "bad signature",
+                "unknown issuer",
+                "unknown ca",
+                "no certificates",
+            ],
+        ) {
+            "tls-fail"
+        } else if contains_any(
+            lower,
+            &[
+                "reset",
+                "refused",
+                "unreachable",
+                "broken pipe",
+                "network is down",
+            ],
+        ) {
+            "tcp-reset"
+        } else {
+            "connect-err"
+        }
+    } else if body {
+        "body-err"
+    } else {
+        "request-err"
+    }
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+/// 拼接错误链文本，便于判断失败发生在解析、连接还是 TLS 阶段。
+///
+/// reqwest 的 `Display` 会带上完整 URL，这里按实际 URL 与 query 做替换，
+/// 保证诊断文本不含查询参数或 userinfo。
+fn describe_error(e: &reqwest::Error) -> String {
+    fn push(parts: &mut Vec<String>, text: String) {
+        if !text.is_empty() && !parts.contains(&text) {
+            parts.push(text);
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut head = e.to_string();
+    if let Some(url) = e.url() {
+        head = head.replace(url.as_str(), "<url>");
+        if let Some(query) = url.query() {
+            head = head.replace(query, "<query>");
+        }
+    }
+    push(&mut parts, head);
+    let mut source = std::error::Error::source(e);
+    while let Some(err) = source {
+        push(&mut parts, err.to_string());
+        source = err.source();
+    }
+    parts.join(": ")
 }
 
 #[cfg(test)]

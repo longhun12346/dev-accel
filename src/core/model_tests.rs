@@ -9,6 +9,7 @@ fn ok_outcome(cap: Capability, latency_ms: u64, bps: Option<u64>) -> ProbeOutcom
         throughput_bps: bps,
         status_code: Some(200),
         reason: None,
+        detail: None,
     }
 }
 

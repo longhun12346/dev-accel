@@ -53,6 +53,7 @@ async fn mirror_4xx_retries_and_strips_connection_extensions() {
                 throughput_bps: None,
                 status_code: Some(200),
                 reason: None,
+                detail: None,
             })
             .await;
     }
@@ -143,6 +144,7 @@ async fn regression_mirror_cache_miss_tries_other_healthy_nodes() {
                 throughput_bps: None,
                 status_code: Some(200),
                 reason: None,
+                detail: None,
             })
             .await;
     }
@@ -224,6 +226,7 @@ async fn preferred_direct_failure_retries_only_public_requests_on_mirror() {
         throughput_bps: None,
         status_code: Some(200),
         reason: None,
+        detail: None,
     };
     let node = MirrorNode::new("mock", format!("{origin}/mirror/"), "mock", [cap]);
     let scheduler = Arc::new(Scheduler::new(

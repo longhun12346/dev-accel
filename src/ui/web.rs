@@ -576,6 +576,29 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       return badge;
     }
 
+    // 把失败短码翻译成可读原因，未知码原样展示。
+    const REASON_LABELS = {
+      'dns-fail': '域名解析失败',
+      'tcp-timeout': '连接超时',
+      'tcp-reset': '连接被重置',
+      'tls-fail': 'TLS 握手失败',
+      'first-byte-timeout': '首包超时',
+      'connect-err': '连接失败',
+      'request-err': '请求失败',
+      'body-err': '响应读取失败',
+      'rate-limited-429': '限流 429',
+      unprobed: '待测速',
+    };
+
+    function describeReason(reason) {
+      return reason ? (REASON_LABELS[reason] || reason) : '';
+    }
+
+    function describeDirectFailure(direct) {
+      const text = direct?.reason ? describeReason(direct.reason) : '不可用';
+      return direct?.status_code ? `${text} · HTTP ${direct.status_code}` : text;
+    }
+
     function renderNodes() {
       const cap = stateData?.capabilities.find(c => c.capability === activeCap);
       const tbody = document.getElementById('node-rows');
@@ -603,8 +626,13 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         row.insertCell().textContent = '-';
         const directNote = !direct
           ? '等待直连探测'
-          : direct.reason || (direct.status_code ? `HTTP ${direct.status_code}` : (direct.preferred ? '直连优先' : '直连可用'));
+          : direct.ok
+            ? (direct.preferred ? '直连优先' : '直连可用') + (direct.latency_ms ? ` · ${direct.latency_ms} ms` : '')
+            : describeDirectFailure(direct);
         row.insertCell().textContent = directNote;
+        if (direct && !direct.ok && direct.detail) {
+          row.cells[5].title = direct.detail;
+        }
       }
       for (const node of cap?.nodes || []) {
         const row = tbody.insertRow();
@@ -615,7 +643,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         row.insertCell().textContent = node.ok ? node.latency_ms + ' ms' : '-';
         row.insertCell().textContent = node.ok ? fmtSpeed(node.throughput_bps) : '-';
         row.insertCell().textContent = node.score.toFixed(1);
-        row.insertCell().textContent = node.reason || (node.ok ? '最近探测成功' : '-');
+        row.insertCell().textContent = node.reason ? describeReason(node.reason) : (node.ok ? '最近探测成功' : '-');
       }
     }
 
