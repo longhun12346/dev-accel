@@ -27,10 +27,14 @@ use std::{
 use tokio::sync::RwLock;
 use tracing::{debug, info};
 
-/// 单轮实测的总预算：超过就用手上已有的结果，不让请求等太久
-const MEASURE_BUDGET: Duration = Duration::from_secs(3);
+/// 候选采集（系统 DNS + DoH）的总预算。它和实测预算之和必须明显小于
+/// reqwest 的 connect_timeout(5s)，否则解析还没结束，连接就已经被判超时，
+/// 触发「超时 → 丢 pin → 重测」的放大回路。
+const CANDIDATE_BUDGET: Duration = Duration::from_millis(1500);
+/// 单轮实测的总预算：到点就拿已完成的结果排序，不丢弃
+const MEASURE_BUDGET: Duration = Duration::from_millis(2500);
 /// 单个候选的连接 / 请求超时
-const MEASURE_TIMEOUT: Duration = Duration::from_secs(3);
+const MEASURE_TIMEOUT: Duration = Duration::from_secs(2);
 /// 测吞吐时最多读这么多字节，避免为选路消耗用户流量
 const MEASURE_BODY_LIMIT: usize = 32 * 1024;
 /// 低于这个吞吐的候选直接淘汰（沿用探针侧的直觉阈值）
@@ -39,8 +43,8 @@ const MIN_THROUGHPUT_BPS: u64 = 256 * 1024;
 const MIN_THROUGHPUT_SAMPLE: usize = 16 * 1024;
 const MEASURE_CONCURRENCY: usize = 4;
 const PIN_TTL: Duration = Duration::from_secs(600);
-const DNS_TIMEOUT: Duration = Duration::from_secs(2);
-const DOH_TIMEOUT: Duration = Duration::from_secs(4);
+const DNS_TIMEOUT: Duration = Duration::from_millis(900);
+const DOH_TIMEOUT: Duration = Duration::from_millis(1200);
 
 /// 编译期内置种子 IP：只作为首启与 DNS 全灭时的兜底候选。
 ///
@@ -84,15 +88,6 @@ pub(crate) const SEED_IPS: &[(&str, &[&str])] = &[
             "140.82.116.9",
         ],
     ),
-    (
-        "release-assets.githubusercontent.com",
-        &[
-            "185.199.108.133",
-            "185.199.109.133",
-            "185.199.110.133",
-            "185.199.111.133",
-        ],
-    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +128,15 @@ impl Pin {
     }
 }
 
-/// 对外暴露的状态快照，字段平铺成 JSON 友好的形状
+/// 选路整体状态：光有 pin 列表无法区分「没启用」与「启用了但过期」
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct RouterStatus {
+    pub mode: &'static str,
+    pub engaged: bool,
+    pub pins: Vec<PinView>,
+}
+
+/// 单个域名的选路快照，字段平铺成 JSON 友好的形状
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct PinView {
     pub host: String,
@@ -146,13 +149,54 @@ pub(crate) struct PinView {
     pub stale: bool,
 }
 
+type ProbeFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// 选路依赖的两个外部动作：采集候选、实测单个 IP。
+///
+/// 抽成 trait 的唯一目的是让测试能塞固定 fixture —— 之前那条"候选测试"
+/// 会真的去打系统 DNS 与 DoH，既慢又违反仓库"单测不碰外网"的约定。
+pub(crate) trait RouteProbe: Send + Sync {
+    fn candidates<'a>(&'a self, host: &'a str) -> ProbeFuture<'a, Vec<(IpAddr, IpSource)>>;
+    fn measure<'a>(
+        &'a self,
+        host: &'a str,
+        ip: IpAddr,
+        source: IpSource,
+    ) -> ProbeFuture<'a, Option<Pin>>;
+}
+
+pub(crate) struct LiveProbe;
+
+impl RouteProbe for LiveProbe {
+    fn candidates<'a>(&'a self, host: &'a str) -> ProbeFuture<'a, Vec<(IpAddr, IpSource)>> {
+        Box::pin(async move {
+            // 网络来源单独设预算：即使 DNS/DoH 全都慢，本地种子仍然可用
+            let network = tokio::time::timeout(CANDIDATE_BUDGET, network_candidates(host))
+                .await
+                .unwrap_or_default();
+            merge_candidates(network, local_candidates(host))
+        })
+    }
+
+    fn measure<'a>(
+        &'a self,
+        host: &'a str,
+        ip: IpAddr,
+        source: IpSource,
+    ) -> ProbeFuture<'a, Option<Pin>> {
+        Box::pin(async move { measure(host, ip, source).await })
+    }
+}
+
 pub struct IpRouter {
     mode: GithubIpRouting,
     /// `auto` 模式下是否已因直连失败而启用；`always` 恒定 true
     engaged: AtomicBool,
     pins: RwLock<HashMap<String, Pin>>,
-    /// 整轮刷新串行化：TTL 10 分钟，刷新是低频事件，单锁足够且不会重复测量
-    refreshing: tokio::sync::Mutex<()>,
+    /// 按域名单飞：一把全局锁会让 5 个白名单域名互相排队，
+    /// 第一个域名解析慢就把其余四个一起拖过连接超时。
+    refreshing: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    probe: Arc<dyn RouteProbe>,
 }
 
 impl IpRouter {
@@ -161,8 +205,37 @@ impl IpRouter {
             engaged: AtomicBool::new(mode == GithubIpRouting::Always),
             mode,
             pins: RwLock::new(HashMap::new()),
-            refreshing: tokio::sync::Mutex::new(()),
+            refreshing: std::sync::Mutex::new(HashMap::new()),
+            probe: Arc::new(LiveProbe),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_probe(mode: GithubIpRouting, probe: Arc<dyn RouteProbe>) -> Arc<Self> {
+        let router = Self::new(mode);
+        Arc::new(Self {
+            mode: router.mode,
+            engaged: AtomicBool::new(router.engaged.load(Ordering::Relaxed)),
+            pins: RwLock::new(HashMap::new()),
+            refreshing: std::sync::Mutex::new(HashMap::new()),
+            probe,
+        })
+    }
+
+    /// 取某个域名的刷新锁（惰性创建，数量由白名单上限决定）
+    fn host_lock(&self, host: &str) -> Arc<tokio::sync::Mutex<()>> {
+        match self.refreshing.lock() {
+            Ok(mut locks) => locks
+                .entry(host.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone(),
+            // 锁中毒只影响去重，不影响正确性：退回一把临时锁即可
+            Err(poisoned) => poisoned
+                .into_inner()
+                .entry(host.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone(),
+        }
     }
 
     pub(crate) fn mode(&self) -> GithubIpRouting {
@@ -206,7 +279,8 @@ impl IpRouter {
                 return Some(pin.clone());
             }
         }
-        let _guard = self.refreshing.lock().await;
+        let lock = self.host_lock(host);
+        let _guard = lock.lock().await;
         // 单飞：等锁期间可能已有别的调用刷新完成
         let cached = self.pins.read().await.get(host).cloned();
         if let Some(pin) = &cached {
@@ -234,18 +308,16 @@ impl IpRouter {
         }
     }
 
-    /// 请求层遇到 `tcp-*` / `tls-*` 失败时调用：丢掉当前 pin 并进入选路
-    pub(crate) fn invalidate(&self, host: &str) {
+    /// 请求层遇到 `tcp-*` / `tls-*` 失败时调用：丢掉当前 pin 并进入选路。
+    ///
+    /// 这里必须真的删掉 pin：`try_write` 失败时悄悄跳过，会让一个坏 IP 继续
+    /// 服务到 TTL 到期（最长 10 分钟），正是这条链路要修的问题。
+    pub(crate) async fn invalidate(&self, host: &str) {
         self.engage();
-        if let Ok(mut pins) = self.pins.try_write() {
-            pins.remove(host);
-        } else {
-            // 拿不到写锁说明刚好有请求在读，交给 TTL 兜底即可
-            debug!(host, "skip pin invalidation, pins busy");
-        }
+        self.pins.write().await.remove(host);
     }
 
-    pub(crate) async fn status(&self) -> Vec<PinView> {
+    pub(crate) async fn status(&self) -> RouterStatus {
         let now = Instant::now();
         let pins = self.pins.read().await;
         let mut views: Vec<PinView> = pins
@@ -262,24 +334,40 @@ impl IpRouter {
             })
             .collect();
         views.sort_by(|a, b| a.host.cmp(&b.host));
-        views
+        RouterStatus {
+            mode: match self.mode {
+                GithubIpRouting::Auto => "auto",
+                GithubIpRouting::Off => "off",
+                GithubIpRouting::Always => "always",
+            },
+            engaged: self.is_engaged(),
+            pins: views,
+        }
     }
 
     async fn measure_best(&self, host: &str) -> Option<Pin> {
-        let candidates = candidates(host).await;
+        let candidates = self.probe.candidates(host).await;
         if candidates.is_empty() {
             return None;
         }
-        let measured: Vec<Pin> = tokio::time::timeout(
-            MEASURE_BUDGET,
-            stream::iter(candidates)
-                .map(|(ip, source)| async move { measure(host, ip, source).await })
-                .buffer_unordered(MEASURE_CONCURRENCY)
-                .filter_map(|pin| async move { pin })
-                .collect::<Vec<_>>(),
-        )
-        .await
-        .unwrap_or_default();
+        // 绝对截止时间逐项判定：到点后未完成的候选立即放弃，**已完成的结果保留**。
+        // 之前用外层 timeout 包 collect，超时会把整批样本一起丢掉。
+        let deadline = tokio::time::Instant::now() + MEASURE_BUDGET;
+        let probe = Arc::clone(&self.probe);
+        let measured: Vec<Pin> = stream::iter(candidates)
+            .map(|(ip, source)| {
+                let probe = Arc::clone(&probe);
+                async move {
+                    tokio::time::timeout_at(deadline, probe.measure(host, ip, source))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+            })
+            .buffer_unordered(MEASURE_CONCURRENCY)
+            .filter_map(|pin| async move { pin })
+            .collect()
+            .await;
         measured
             .into_iter()
             .filter(|pin| {
@@ -305,19 +393,43 @@ fn is_public(ip: IpAddr) -> bool {
     !ip.is_multicast() && ip_network::IpNetwork::from(ip).is_global()
 }
 
-/// 三源并集：系统 DNS、DoH、编译期种子；全部候选一律过实测
-async fn candidates(host: &str) -> Vec<(IpAddr, IpSource)> {
+/// 本地种子：不依赖任何 I/O，采集超时也不会丢
+fn local_candidates(host: &str) -> Vec<(IpAddr, IpSource)> {
+    seed_ips(host)
+        .into_iter()
+        .filter(|ip| is_public(*ip))
+        .map(|ip| (ip, IpSource::Seed))
+        .collect()
+}
+
+/// 网络来源：系统 DNS 与两个 DoH 服务并发查询，任一可用即合并
+async fn network_candidates(host: &str) -> Vec<(IpAddr, IpSource)> {
     let (system, doh) = tokio::join!(system_candidates(host), doh_candidates(host));
+    system.into_iter().chain(doh).collect()
+}
+
+/// 三源并集后去重；同一 IP 保留更权威的来源标注（系统 DNS > DoH > 种子）。
+///
+/// 用显式优先级而不是"后来者覆盖"，避免合并顺序一变标注就变。
+fn merge_candidates(
+    network: Vec<(IpAddr, IpSource)>,
+    local: Vec<(IpAddr, IpSource)>,
+) -> Vec<(IpAddr, IpSource)> {
+    let rank = |source: IpSource| match source {
+        IpSource::SystemDns => 0,
+        IpSource::Doh => 1,
+        IpSource::Seed => 2,
+    };
     let mut merged: BTreeMap<IpAddr, IpSource> = BTreeMap::new();
-    // 优先级：直接解析到的 > DoH > 种子（同 IP 保留更靠前的来源标注）
-    for (ip, source) in doh.into_iter().chain(system) {
-        if is_public(ip) {
-            merged.insert(ip, source);
+    for (ip, source) in local.into_iter().chain(network) {
+        if !is_public(ip) {
+            continue;
         }
-    }
-    for ip in seed_ips(host) {
-        if is_public(ip) {
-            merged.entry(ip).or_insert(IpSource::Seed);
+        match merged.get(&ip) {
+            Some(existing) if rank(*existing) <= rank(source) => {}
+            _ => {
+                merged.insert(ip, source);
+            }
         }
     }
     merged.into_iter().collect()
@@ -340,7 +452,9 @@ async fn system_candidates(host: &str) -> Vec<(IpAddr, IpSource)> {
     }
 }
 
-/// DoH 结果同样只是候选，必须过实测；两个服务商任一可用即合并
+/// DoH 结果同样只是候选，必须过实测；两个服务商**并发**查询。
+///
+/// 串行版本最坏要等 2 个 4s，比连接超时还长，正是那条放大回路的源头。
 async fn doh_candidates(host: &str) -> Vec<(IpAddr, IpSource)> {
     let client = match reqwest::Client::builder()
         .no_proxy()
@@ -350,26 +464,30 @@ async fn doh_candidates(host: &str) -> Vec<(IpAddr, IpSource)> {
         Ok(client) => client,
         Err(_) => return Vec::new(),
     };
-    let endpoints = [
-        format!("https://1.1.1.1/dns-query?name={host}&type=A"),
-        format!("https://dns.alidns.com/resolve?name={host}&type=A"),
-    ];
-    let mut found = Vec::new();
-    for url in endpoints {
-        let Ok(resp) = client
-            .get(&url)
-            .header("accept", "application/dns-json")
-            .send()
-            .await
-        else {
-            continue;
-        };
-        let Ok(body) = resp.text().await else {
-            continue;
-        };
-        found.extend(parse_doh_answers(&body));
-    }
-    found.into_iter().map(|ip| (ip, IpSource::Doh)).collect()
+    let cloudflare_url = format!("https://1.1.1.1/dns-query?name={host}&type=A");
+    let alidns_url = format!("https://dns.alidns.com/resolve?name={host}&type=A");
+    let cloudflare = doh_query(&client, &cloudflare_url);
+    let alidns = doh_query(&client, &alidns_url);
+    let (a, b) = tokio::join!(cloudflare, alidns);
+    a.into_iter()
+        .chain(b)
+        .map(|ip| (ip, IpSource::Doh))
+        .collect()
+}
+
+async fn doh_query(client: &reqwest::Client, url: &str) -> Vec<IpAddr> {
+    let Ok(resp) = client
+        .get(url)
+        .header("accept", "application/dns-json")
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(body) = resp.text().await else {
+        return Vec::new();
+    };
+    parse_doh_answers(&body)
 }
 
 /// 兼容 Cloudflare（`Answer[].data`）与阿里（同结构）两种 JSON 形状

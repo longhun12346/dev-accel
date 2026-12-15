@@ -731,12 +731,12 @@ impl GatewayServer {
                             return Self::routed(resp, "DIRECT");
                         }
                         Err((_, reason)) => {
-                            self.scheduler.mark_direct_unavailable(cap).await;
-                            // 解析/连接/TLS 类失败通常是"这个 IP 不行"，重选一次再试，
-                            // 仍失败才进镜像池。失败不计入节点账，只作直连诊断。
+                            // 解析/连接/TLS 类失败通常是"这个 IP 不行"：先换 IP 重试，
+                            // 真的还不行才把这个能力判成"直连不可用"。顺序不能反——
+                            // 先判不可用再重试成功，会让该能力白走 20 分钟镜像。
                             if let Some(router) = self.scheduler.ip_router() {
                                 if crate::core::github_ip::is_routing_failure(&reason) {
-                                    router.invalidate(host);
+                                    router.invalidate(host).await;
                                     tokio::time::sleep(Duration::from_millis(50)).await;
                                     if let Ok(resp) = self
                                         .try_forward(
@@ -761,6 +761,7 @@ impl GatewayServer {
                                     }
                                 }
                             }
+                            self.scheduler.mark_direct_unavailable(cap).await;
                             direct_failure = Some(reason);
                         }
                     }
@@ -925,6 +926,10 @@ impl GatewayServer {
 
         let resp = builder.send().await.map_err(|e| {
             let (kind, detail) = crate::core::probe::describe_transport_error(&e);
+            // 任何一条转发路径（网页、API、下载、镜像）都从这里出去，
+            // 白名单域名的连接类失败必须让选路立刻丢掉这个 IP；
+            // 只挂在加速分支上时，网页直连遇到坏 pin 会一直坏到 TTL 到期。
+            self.note_transport_failure(url, kind);
             (None, format!("{kind}: {detail}"))
         })?;
 
@@ -961,6 +966,33 @@ impl GatewayServer {
         }
 
         Ok(out.body(stream_from_reqwest(resp)).unwrap())
+    }
+
+    /// 白名单域名的解析/连接/TLS 失败：让选路立刻换 IP。
+    ///
+    /// 镜像域名不会命中白名单，所以这里天然只影响 GitHub 原站。
+    fn note_transport_failure(&self, url: &str, kind: &str) {
+        if !matches!(kind, "dns-fail" | "tcp-timeout" | "tcp-reset" | "tls-fail") {
+            return;
+        }
+        let Some(router) = self.scheduler.ip_router() else {
+            return;
+        };
+        let Ok(parsed) = reqwest::Url::parse(url) else {
+            return;
+        };
+        if parsed.port_or_known_default() != Some(443) {
+            return;
+        }
+        let Some(host) = parsed.host_str() else {
+            return;
+        };
+        if crate::gateway::github::GITHUB_WHITELIST_HOSTS.contains(&host) {
+            // 这里在同步的错误映射里，用 spawn 把异步失效甩出去，
+            // 不让写锁竞争拖慢错误返回。
+            let host = host.to_string();
+            tokio::spawn(async move { router.invalidate(&host).await });
+        }
     }
 
     async fn forward_raw(

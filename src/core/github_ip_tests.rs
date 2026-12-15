@@ -11,7 +11,7 @@ async fn non_whitelisted_hosts_never_get_a_pin() {
     assert!(router.pin("example.com").await.is_none());
     assert!(router.pin("github.com.evil.test").await.is_none());
     assert!(router.pin("api.github.com").await.is_none());
-    assert!(router.status().await.is_empty());
+    assert!(router.status().await.pins.is_empty());
 }
 
 #[tokio::test]
@@ -19,7 +19,7 @@ async fn off_mode_never_engages_even_after_failures() {
     let router = router(GithubIpRouting::Off);
     assert!(!router.is_engaged());
     router.engage();
-    router.invalidate("github.com");
+    router.invalidate("github.com").await;
     assert!(!router.is_engaged());
     assert!(router.pin("github.com").await.is_none());
 }
@@ -55,10 +55,10 @@ async fn invalidate_drops_the_cached_pin() {
         measured_at: Instant::now(),
     };
     router.pins.write().await.insert("github.com".into(), pin);
-    assert_eq!(router.status().await.len(), 1);
+    assert_eq!(router.status().await.pins.len(), 1);
 
-    router.invalidate("github.com");
-    assert!(router.status().await.is_empty());
+    router.invalidate("github.com").await;
+    assert!(router.status().await.pins.is_empty());
     assert!(router.is_engaged());
 }
 
@@ -77,22 +77,45 @@ fn seeds_only_cover_whitelisted_hosts_and_are_public() {
     }
 }
 
-#[tokio::test]
-async fn candidates_always_include_seeds_and_stay_public() {
-    let found = candidates("github.com").await;
-    assert!(!found.is_empty());
-    for (ip, _) in &found {
-        assert!(is_public(*ip));
-    }
-    // 同一 IP 只能出现一次，来源按 系统 DNS > DoH > 种子 的顺序保留
-    let unique: std::collections::BTreeSet<IpAddr> = found.iter().map(|(ip, _)| *ip).collect();
-    assert_eq!(unique.len(), found.len());
-    // 种子必须原样出现在候选里，否则"DNS 全灭"时无兜底
-    for ip in seed_ips("github.com") {
+#[test]
+fn merge_keeps_seeds_and_prefers_more_authoritative_labels() {
+    let seed: IpAddr = "140.82.112.3".parse().unwrap();
+    let resolved: IpAddr = "140.82.113.3".parse().unwrap();
+    let local = local_candidates("github.com");
+    assert!(local.iter().any(|(ip, _)| *ip == seed));
+
+    // 同一 IP 同时来自种子与系统 DNS 时，标注升级为系统 DNS
+    let network = vec![(seed, IpSource::SystemDns), (resolved, IpSource::Doh)];
+    let merged = merge_candidates(network, local);
+    let label = |ip: IpAddr| {
+        merged
+            .iter()
+            .find(|(candidate, _)| *candidate == ip)
+            .map(|(_, source)| *source)
+    };
+    assert_eq!(label(seed), Some(IpSource::SystemDns));
+    assert_eq!(label(resolved), Some(IpSource::Doh));
+
+    // 私有/保留地址不进入候选，即便来源声称可用
+    let private = vec![("127.0.0.1".parse().unwrap(), IpSource::SystemDns)];
+    let merged = merge_candidates(private, Vec::new());
+    assert!(merged.is_empty());
+}
+
+#[test]
+fn local_candidates_cover_every_whitelisted_host() {
+    for host in crate::gateway::github::GITHUB_WHITELIST_HOSTS {
+        let local = local_candidates(host);
+        if seed_ips(host).is_empty() {
+            continue;
+        }
         assert!(
-            found.iter().any(|(candidate, _)| *candidate == ip),
-            "seed ip {ip} missing from candidates"
+            !local.is_empty(),
+            "{host} has seeds but produced no local candidate"
         );
+        assert!(local
+            .iter()
+            .all(|(ip, source)| is_public(*ip) && *source == IpSource::Seed));
     }
 }
 
@@ -151,12 +174,14 @@ async fn status_reports_age_and_staleness() {
         measured_at: Instant::now() - PIN_TTL - Duration::from_secs(5),
     };
     router.pins.write().await.insert("github.com".into(), stale);
-    let views = router.status().await;
-    assert_eq!(views.len(), 1);
-    assert_eq!(views[0].host, "github.com");
-    assert_eq!(views[0].source, "doh");
-    assert!(views[0].stale);
-    assert!(views[0].age_secs >= PIN_TTL.as_secs());
+    let status = router.status().await;
+    assert_eq!(status.mode, "always");
+    assert!(status.engaged);
+    assert_eq!(status.pins.len(), 1);
+    assert_eq!(status.pins[0].host, "github.com");
+    assert_eq!(status.pins[0].source, "doh");
+    assert!(status.pins[0].stale);
+    assert!(status.pins[0].age_secs >= PIN_TTL.as_secs());
 }
 
 #[test]
@@ -167,4 +192,138 @@ fn routing_failures_are_recognised_from_forward_reasons() {
     assert!(is_routing_failure("tcp-timeout: timed out"));
     assert!(!is_routing_failure("http-404"));
     assert!(!is_routing_failure("direct-and-mirrors-failed"));
+}
+
+/// 固定 fixture：候选与实测都由测试决定，不碰真实网络
+struct FakeProbe {
+    candidates: Vec<IpAddr>,
+    /// 每个 IP 对应的首包耗时；`None` 表示这个候选直接失败
+    first_byte: Vec<(IpAddr, Option<u64>)>,
+    measure_calls: std::sync::atomic::AtomicUsize,
+    /// 第 N 次之后的实测全部失败，用来验证"重测失败保留旧 pin"
+    fail_from_call: std::sync::atomic::AtomicUsize,
+}
+
+impl FakeProbe {
+    fn fail_after(&self, limit: usize) {
+        self.fail_from_call
+            .store(limit, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn new(candidates: Vec<&str>, first_byte: Vec<(&str, Option<u64>)>) -> Arc<Self> {
+        Arc::new(Self {
+            candidates: candidates.iter().map(|ip| ip.parse().unwrap()).collect(),
+            first_byte: first_byte
+                .into_iter()
+                .map(|(ip, ms)| (ip.parse().unwrap(), ms))
+                .collect(),
+            measure_calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_from_call: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        })
+    }
+}
+
+impl RouteProbe for FakeProbe {
+    fn candidates<'a>(&'a self, _host: &'a str) -> ProbeFuture<'a, Vec<(IpAddr, IpSource)>> {
+        let list = self
+            .candidates
+            .iter()
+            .map(|ip| (*ip, IpSource::Seed))
+            .collect();
+        Box::pin(async move { list })
+    }
+
+    fn measure<'a>(
+        &'a self,
+        _host: &'a str,
+        ip: IpAddr,
+        source: IpSource,
+    ) -> ProbeFuture<'a, Option<Pin>> {
+        let call = self
+            .measure_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if call
+            >= self
+                .fail_from_call
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Box::pin(async move { None });
+        }
+        let first_byte = self
+            .first_byte
+            .iter()
+            .find(|(candidate, _)| *candidate == ip)
+            .and_then(|(_, ms)| *ms);
+        Box::pin(async move {
+            // 失败候选永久挂起：只有截止时间能让它退出
+            if first_byte.is_none() {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            first_byte.map(|first_byte_ms| Pin {
+                ip,
+                source,
+                connect_ms: first_byte_ms / 2,
+                first_byte_ms,
+                throughput_bps: None,
+                measured_at: Instant::now(),
+            })
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_keeps_candidates_that_finished_in_time() {
+    // 三个候选：50ms 与 90ms 能在预算内回来，第三个永远不回来
+    let probe = FakeProbe::new(
+        vec!["140.82.112.3", "140.82.113.3", "140.82.114.3"],
+        vec![
+            ("140.82.112.3", Some(50)),
+            ("140.82.113.3", Some(90)),
+            ("140.82.114.3", None),
+        ],
+    );
+    let router = IpRouter::with_probe(GithubIpRouting::Always, probe.clone());
+    let pin = router
+        .ensure_fresh("github.com")
+        .await
+        .expect("fast candidates must not be discarded when one hangs");
+    assert_eq!(pin.ip.to_string(), "140.82.112.3");
+    assert_eq!(pin.first_byte_ms, 50);
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_flight_measures_a_host_once() {
+    let probe = FakeProbe::new(vec!["140.82.112.3"], vec![("140.82.112.3", Some(40))]);
+    let router = IpRouter::with_probe(GithubIpRouting::Always, probe.clone());
+    let (a, b) = tokio::join!(router.pin("github.com"), router.pin("github.com"));
+    assert!(a.is_some() && b.is_some());
+    assert_eq!(
+        probe
+            .measure_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "并发 pin 只应触发一次实测"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_measure_falls_back_and_keeps_stale_pin() {
+    // 第一次测得可用 IP，之后的实测全部失败：应保留旧 pin 而不是返回 None
+    let probe = FakeProbe::new(vec!["140.82.112.3"], vec![("140.82.112.3", Some(60))]);
+    let router = IpRouter::with_probe(GithubIpRouting::Always, probe.clone());
+    assert!(router.pin("github.com").await.is_some());
+
+    // 让 pin 过期，下一次 pin() 会重测；重测全灭
+    {
+        let mut pins = router.pins.write().await;
+        if let Some(pin) = pins.get_mut("github.com") {
+            pin.measured_at = Instant::now() - PIN_TTL - Duration::from_secs(1);
+        }
+    }
+    probe.fail_after(1);
+    let stale = router.ensure_fresh("github.com").await;
+    assert!(
+        stale.is_some(),
+        "重测失败时必须保留旧 pin，避免抖动期掉到不可信解析"
+    );
 }

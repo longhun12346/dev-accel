@@ -591,19 +591,29 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       unprobed: '待测速',
     };
 
-    // 选路结果只做展示：域名、IP、来源、首包耗时；无 pin 时说明仍走系统 DNS
-    function describeIpRoute(pins) {
-      if (!Array.isArray(pins) || !pins.length) return '未启用（走系统 DNS）';
-      return pins
+    // 选路状态：mode/engaged 决定"现在用不用选路"，pins 决定"选到了哪个 IP"。
+    // 只有 pins 时无法区分 off、auto 未启用、已启用但 pin 过期三种情况。
+    const IP_MODE_LABELS = { auto: '自动', off: '已关闭', always: '始终' };
+
+    function describeIpRoute(status) {
+      const pins = status && Array.isArray(status.pins) ? status.pins : [];
+      const mode = IP_MODE_LABELS[status?.mode] || status?.mode || '';
+      if (!status) return '未启用（走系统 DNS）';
+      if (status.mode === 'off') return '已关闭（走系统 DNS）';
+      if (!status.engaged) return `${mode}：未触发（走系统 DNS）`;
+      if (!pins.length) return `${mode}：已启用，等待选路结果`;
+      const detail = pins
         .map(pin => `${pin.host} → ${pin.ip}（${pin.source}，首包 ${pin.first_byte_ms} ms${pin.stale ? '，已过期' : ''}）`)
         .join('；');
+      return `${mode}：${detail}`;
     }
 
-    function renderIpRoute(pins) {
+    function renderIpRoute(status) {
       const el = document.getElementById('diag-ip-route');
       if (!el) return;
-      el.textContent = describeIpRoute(pins);
-      el.title = Array.isArray(pins) && pins.length
+      el.textContent = describeIpRoute(status);
+      const pins = status && Array.isArray(status.pins) ? status.pins : [];
+      el.title = pins.length
         ? pins.map(pin => `${pin.host}: 建连 ${pin.connect_ms} ms，首包 ${pin.first_byte_ms} ms，${pin.age_secs}s 前测量`).join('\n')
         : '';
     }

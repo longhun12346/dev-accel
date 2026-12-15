@@ -125,7 +125,7 @@ impl Scheduler {
         self.prober.ip_router()
     }
 
-    pub(crate) async fn ip_status(&self) -> Option<Vec<crate::core::github_ip::PinView>> {
+    pub(crate) async fn ip_status(&self) -> Option<crate::core::github_ip::RouterStatus> {
         let router = self.ip_router()?;
         Some(router.status().await)
     }
