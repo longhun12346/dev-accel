@@ -400,6 +400,33 @@ impl GatewayServer {
             "/api/verify" => {
                 return self.handle_verify_api().await;
             }
+            "/api/github-ip/refresh" => {
+                // 面板「重测选路」：只重测当前已经 pin 的域名，
+                // 未启用的模式不会因为点一下按钮就被打开。
+                let Some(router) = self.scheduler.ip_router() else {
+                    return json_response(
+                        StatusCode::OK,
+                        serde_json::json!({"refreshed": [], "reason": "routing-disabled"}),
+                    );
+                };
+                let hosts: Vec<String> = self
+                    .scheduler
+                    .ip_status()
+                    .await
+                    .map(|status| status.pins.into_iter().map(|pin| pin.host).collect())
+                    .unwrap_or_default();
+                let mut refreshed = Vec::new();
+                for host in hosts {
+                    if let Some(pin) = router.refresh(&host).await {
+                        refreshed.push(serde_json::json!({
+                            "host": host,
+                            "ip": pin.ip.to_string(),
+                            "first_byte_ms": pin.first_byte_ms,
+                        }));
+                    }
+                }
+                return json_response(StatusCode::OK, serde_json::json!({"refreshed": refreshed}));
+            }
             "/api/ca/install" => self.env_mgr.install_ca().await,
             "/api/ca/uninstall" => match self.env_mgr.restore_all().await {
                 Ok(()) => self.env_mgr.uninstall_ca().await,
@@ -666,14 +693,16 @@ impl GatewayServer {
                 DirectBody::Stream(reqwest::Body::wrap_stream(body.into_data_stream()))
             };
             let resp = self.forward_raw(method, url, headers, body).await;
+            let ip = self.routed_ip(url).await;
             self.traffic
-                .push(
+                .push_with_ip(
                     method.as_str(),
                     url,
                     "DIRECT",
                     false,
                     resp.status().as_u16(),
                     reason,
+                    ip,
                 )
                 .await;
             return resp;
@@ -709,14 +738,16 @@ impl GatewayServer {
                         DirectBody::Buffered(body_bytes),
                     )
                     .await;
+                let ip = self.routed_ip(target_url).await;
                 self.traffic
-                    .push(
+                    .push_with_ip(
                         method.as_str(),
                         target_url,
                         "DIRECT",
                         false,
                         resp.status().as_u16(),
                         reason,
+                        ip,
                     )
                     .await;
                 resp
@@ -829,14 +860,16 @@ impl GatewayServer {
                     }
                 }
                 if let Some(reason) = direct_failure {
+                    let ip = self.routed_ip(target_url).await;
                     self.traffic
-                        .push(
+                        .push_with_ip(
                             method.as_str(),
                             target_url,
                             "DIRECT",
                             false,
                             502,
                             "direct-and-mirrors-failed",
+                            ip,
                         )
                         .await;
                     return Self::direct_error(reason, 1);
@@ -850,14 +883,16 @@ impl GatewayServer {
                         DirectBody::Buffered(body_bytes),
                     )
                     .await;
+                let ip = self.routed_ip(target_url).await;
                 self.traffic
-                    .push(
+                    .push_with_ip(
                         method.as_str(),
                         target_url,
                         "DIRECT",
                         false,
                         resp.status().as_u16(),
                         "mirror-fallback",
+                        ip,
                     )
                     .await;
                 resp
@@ -1062,6 +1097,23 @@ impl GatewayServer {
             reason.split(':').next().unwrap_or_default().trim(),
             "dns-fail" | "tcp-timeout" | "tcp-reset" | "tls-fail"
         )
+    }
+
+    /// 该直连请求落在哪个选路 IP 上。
+    ///
+    /// 数据源是路由表的 pin：选路开启且命中白名单时才非空。关闭/未触发/
+    /// 非白名单域名都返回 `None`，前端据此不加后缀，避免凭猜测显示 IP。
+    async fn routed_ip(&self, url: &str) -> Option<String> {
+        let host = reqwest::Url::parse(url)
+            .ok()?
+            .host_str()?
+            .to_ascii_lowercase();
+        let status = self.scheduler.ip_status().await?;
+        status
+            .pins
+            .into_iter()
+            .find(|pin| pin.host == host)
+            .map(|pin| pin.ip)
     }
 
     /// 同步等待选路丢弃该域名的 pin，供重试路径使用。

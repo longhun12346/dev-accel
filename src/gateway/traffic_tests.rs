@@ -21,3 +21,23 @@ async fn test_traffic_log_ring_buffer_order_and_cap() {
     assert_eq!(all[0].target, "/p/74");
     assert_eq!(all[MAX_RECORDS - 1].target, "/p/15");
 }
+
+#[tokio::test]
+async fn records_carry_the_routed_ip_for_direct_requests() {
+    let log = TrafficLog::new();
+    log.push("GET", "https://github.com/a", "DIRECT", false, 200, "web")
+        .await;
+    log.push_with_ip(
+        "GET",
+        "https://github.com/b",
+        "DIRECT",
+        false,
+        200,
+        "web",
+        Some("140.82.112.3".into()),
+    )
+    .await;
+    let all = log.recent(10).await;
+    assert_eq!(all[0].ip.as_deref(), Some("140.82.112.3"));
+    assert_eq!(all[1].ip, None, "non-routed writes must not invent an IP");
+}
