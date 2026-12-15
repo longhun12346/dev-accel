@@ -22,7 +22,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-proxy-system"] }
 open = "5"
-rand = "0.8"
+rand = "0.10"
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -46,7 +46,7 @@ tokio = { version = "1", features = ["test-util"] }
 hyper = { version = "1", features = ["client"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-shlex = "1"
+shlex = "2"
 security-framework = "3"
 security-framework-sys = "2"
 system-configuration = "0.8"
@@ -59,14 +59,14 @@ libc = "0.2"
 libproc = "0.14"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-shlex = "1"
+shlex = "2"
 ksni = "0.3.8"
 image = { version = "0.25", default-features = false, features = ["ico"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.27", default-features = false }
-winreg = "0.52"
-windows-sys = { version = "0.59", features = [
+winreg = "0.56"
+windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Networking_WinInet",
   "Win32_System_Com",
