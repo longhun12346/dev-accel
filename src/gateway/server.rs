@@ -117,7 +117,7 @@ fn generate_api_token() -> String {
 
 impl GatewayServer {
     pub fn new(scheduler: Arc<Scheduler>, listen_port: u16) -> anyhow::Result<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::gateway::tls::crypto_provider().install_default();
         let docker = Arc::new(DockerGateway::new(Arc::clone(&scheduler))?);
         let env_mgr = Arc::new(EnvManager::new(listen_port));
         let traffic = Arc::new(TrafficLog::new());

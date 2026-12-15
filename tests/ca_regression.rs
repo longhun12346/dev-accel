@@ -1,4 +1,4 @@
-use dev_accel::env::ca::LocalCaBundle;
+use dev_accel::{env::ca::LocalCaBundle, gateway::tls::crypto_provider};
 use rustls::{
     client::{danger::ServerCertVerifier, WebPkiServerVerifier},
     pki_types::{pem::PemObject, CertificateDer, ServerName, UnixTime},
@@ -8,15 +8,16 @@ use std::{sync::Arc, time::Duration};
 
 #[test]
 fn regression_fresh_leaf_has_a_rolling_usable_lifetime() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto_provider().install_default();
     let ca = LocalCaBundle::generate().unwrap();
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_slice(ca.root_cert_pem.as_bytes()).unwrap())
         .unwrap();
-    let verifier = WebPkiServerVerifier::builder(Arc::new(roots))
-        .build()
-        .unwrap();
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(crypto_provider()))
+            .build()
+            .unwrap();
     let intermediate = CertificateDer::from_pem_slice(ca.intermediate_cert_pem.as_bytes()).unwrap();
     // A freshly issued desktop certificate must have at least 60 days of
     // usable life. Use a rolling verification clock, not a hard-coded 2027 date.

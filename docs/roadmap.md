@@ -92,7 +92,7 @@
 
 - [x] **双层 E2E 测试体系**
   - 离线确定性 Mock E2E（`tests/e2e_mock.rs`）：覆盖容灾切换、冷却、Range 206 流式转发、Docker 401→Token→302 剥离 Auth、凭证防泄露。
-- [ ] **TODO：完成真实桌面环境验收**
+- [ ] **TODO：完成真实桌面环境验收**（逐项清单见 [`docs/desktop-acceptance.md`](desktop-acceptance.md)）
   - macOS 登录桌面会话：验证 Keychain 根证书安装/卸载、网络 PAC 授权、菜单栏退出、SIGTERM 恢复和 Git `sslCAInfo` 回滚。
   - Linux GNOME 桌面会话：验证 `gsettings` PAC、p11-kit 用户信任锚点、StatusNotifierItem 托盘（GNOME 扩展）、systemd 用户自启动、SIGTERM 恢复和环境变量回滚。
   - Windows：运行 `scripts/e2e-live.ps1`，验证安装包启动、状态接口 Token、Git 配置回滚、异常退出恢复和 Docker manifest 拉取。

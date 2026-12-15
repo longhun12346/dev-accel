@@ -116,6 +116,7 @@ cargo run -- restore
 - 安全边界与漏洞披露见 [SECURITY.md](SECURITY.md)
 - 参与贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)
 - 回归、端到端与覆盖率门槛见 [docs/regression-tests.md](docs/regression-tests.md)
+- 真机验收（macOS / Linux / Windows）逐项清单见 [docs/desktop-acceptance.md](docs/desktop-acceptance.md)
 
 ## 致谢与声明
 
