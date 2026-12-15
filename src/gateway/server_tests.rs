@@ -402,11 +402,13 @@ fn test_stream_and_full_body_constructors() {
 fn api_token_is_32_hex_chars_and_random_per_call() {
     let token = generate_api_token();
     assert_eq!(token.len(), 32, "16 字节应编码成 32 个十六进制字符");
+    // 断言消息里不要带 token 本身：带凭据的 panic 文案会被 code scanning
+    // 判成 rust/cleartext-logging
     assert!(
         token
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-        "token 必须是小写十六进制：{token}"
+        "token 必须是小写十六进制"
     );
     assert!(token.bytes().any(|b| b != b'0'), "token 不应是全零");
     assert_ne!(token, generate_api_token(), "两次生成不应相同");
