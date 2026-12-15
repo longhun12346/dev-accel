@@ -2,8 +2,8 @@ use crate::gateway::github::GITHUB_WHITELIST_HOSTS;
 use anyhow::{ensure, Context, Result};
 use rcgen::{
     date_time_ymd, BasicConstraints, CertificateParams, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, KeyPair, KeyUsagePurpose, NameConstraints,
-    SanType,
+    ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    NameConstraints, SanType,
 };
 use std::path::Path;
 
@@ -32,6 +32,8 @@ impl LocalCaBundle {
 
         let root_key = KeyPair::generate()?;
         let root_cert = root_params.self_signed(&root_key)?;
+        // rcgen 0.14 起签发者在 Issuer 里，证书本身不再能当签发者用
+        let root_issuer = Issuer::new(root_params, root_key);
 
         // 2. Intermediate CA with Name Constraints locked to GITHUB_WHITELIST_HOSTS
         let mut inter_params = CertificateParams::default();
@@ -58,7 +60,7 @@ impl LocalCaBundle {
         });
 
         let inter_key = KeyPair::generate()?;
-        let inter_cert = inter_params.signed_by(&inter_key, &root_cert, &root_key)?;
+        let inter_cert = inter_params.signed_by(&inter_key, &root_issuer)?;
 
         Ok(Self {
             root_cert_pem: root_cert.pem(),
@@ -110,20 +112,20 @@ impl LocalCaBundle {
         // 用磁盘上那把真正带 Name Constraints 的中间证书作为签发者，
         // 而不是现场自签一个"空壳 CA"：这样 leaf 的 issuer / AKI / 有效期
         // 都与最终下发给客户端的 chain 完全一致，约束不再依赖代码里的白名单检查。
-        let inter_params = CertificateParams::from_ca_cert_pem(&self.intermediate_cert_pem)
-            .context("persisted intermediate CA is not a valid CA certificate")?;
-        ensure!(
-            inter_params.name_constraints.is_some(),
-            "persisted intermediate CA lost its name constraints; refusing to issue"
-        );
+        //
+        // rcgen 0.14 的 `Issuer` 只保留 DN / key usages / key id，不再暴露有效期与
+        // Name Constraints，所以这两项安全检查改为直接解析持久化的那张证书。
+        let (issuer_not_before, issuer_not_after) =
+            persisted_issuer_window(&self.intermediate_cert_pem)?;
         let now = time::OffsetDateTime::now_utc();
         ensure!(
-            inter_params.not_before <= now && now < inter_params.not_after,
+            issuer_not_before <= now && now < issuer_not_after,
             "persisted intermediate CA is not currently valid; renew the local trust bundle"
         );
-        let not_before = (now - time::Duration::days(1)).max(inter_params.not_before);
-        let not_after = (now + time::Duration::days(365)).min(inter_params.not_after);
-        let inter_cert = inter_params.self_signed(&inter_key)?;
+        let not_before = (now - time::Duration::days(1)).max(issuer_not_before);
+        let not_after = (now + time::Duration::days(365)).min(issuer_not_after);
+        let inter_issuer = Issuer::from_ca_cert_pem(&self.intermediate_cert_pem, inter_key)
+            .context("persisted intermediate CA is not a valid CA certificate")?;
 
         let mut leaf_params = CertificateParams::default();
         leaf_params.is_ca = IsCa::NoCa;
@@ -143,9 +145,36 @@ impl LocalCaBundle {
         leaf_params.distinguished_name = dn;
 
         let leaf_key = KeyPair::generate()?;
-        let leaf_cert = leaf_params.signed_by(&leaf_key, &inter_cert, &inter_key)?;
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &inter_issuer)?;
         Ok((leaf_cert.pem(), leaf_key.serialize_pem()))
     }
+}
+
+/// 解析持久化的中间证书，取出它自己的有效期，并确认 Name Constraints 仍在。
+///
+/// rcgen 0.14 的 `Issuer` 不再暴露这两项，而它们是"中间 CA 只能签白名单域名且
+/// 叶证书不得越过其有效期"的密码学依据，所以这里用 `x509-parser` 直接读——
+/// 该 crate 本来就在 rcgen 的依赖树里，不额外引入新包。
+fn persisted_issuer_window(pem_text: &str) -> Result<(time::OffsetDateTime, time::OffsetDateTime)> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(pem_text.as_bytes())
+        .map_err(|e| anyhow::anyhow!("persisted intermediate CA is not valid PEM: {e}"))?;
+    let cert = pem.parse_x509().map_err(|e| {
+        anyhow::anyhow!("persisted intermediate CA is not a valid certificate: {e}")
+    })?;
+
+    let constraints = cert.name_constraints().map_err(|e| {
+        anyhow::anyhow!("persisted intermediate CA has unreadable name constraints: {e}")
+    })?;
+    ensure!(
+        constraints.is_some(),
+        "persisted intermediate CA lost its name constraints; refusing to issue"
+    );
+
+    let validity = cert.validity();
+    Ok((
+        validity.not_before.to_datetime(),
+        validity.not_after.to_datetime(),
+    ))
 }
 
 #[cfg(test)]

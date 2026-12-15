@@ -23,7 +23,9 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-proxy-system"] }
 open = "5"
 rand = "0.10"
-rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
+rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
+# 读持久化中间证书的有效期与 Name Constraints：rcgen 0.14 的 Issuer 不再暴露这两项
+x509-parser = "0.18"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
@@ -40,7 +42,7 @@ which = "8"
 subtle = "2"
 
 [dev-dependencies]
-x509-parser = { version = "0.16", features = ["verify"] }
+x509-parser = { version = "0.18", features = ["verify"] }
 # 仅用于让选路的 deadline 单测跑在虚拟时钟上，不引入真实等待
 tokio = { version = "1", features = ["test-util"] }
 hyper = { version = "1", features = ["client"] }
