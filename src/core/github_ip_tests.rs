@@ -1,5 +1,7 @@
+use super::live::{measure, FixedDns};
 use super::*;
 use crate::env::config::GithubIpRouting;
+use reqwest::dns::{Name, Resolve};
 
 fn router(mode: GithubIpRouting) -> Arc<IpRouter> {
     IpRouter::new(mode)
@@ -199,6 +201,8 @@ struct FakeProbe {
     candidates: Vec<IpAddr>,
     /// 每个 IP 对应的首包耗时；`None` 表示这个候选直接失败
     first_byte: Vec<(IpAddr, Option<u64>)>,
+    /// 每个 IP 对应的实测吞吐；列表里没有就是 `None`（样本不足）
+    throughput: Vec<(IpAddr, Option<u64>)>,
     measure_calls: std::sync::atomic::AtomicUsize,
     /// 第 N 次之后的实测全部失败，用来验证"重测失败保留旧 pin"
     fail_from_call: std::sync::atomic::AtomicUsize,
@@ -211,11 +215,23 @@ impl FakeProbe {
     }
 
     fn new(candidates: Vec<&str>, first_byte: Vec<(&str, Option<u64>)>) -> Arc<Self> {
+        Self::with_throughput(candidates, first_byte, vec![])
+    }
+
+    fn with_throughput(
+        candidates: Vec<&str>,
+        first_byte: Vec<(&str, Option<u64>)>,
+        throughput: Vec<(&str, Option<u64>)>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             candidates: candidates.iter().map(|ip| ip.parse().unwrap()).collect(),
             first_byte: first_byte
                 .into_iter()
                 .map(|(ip, ms)| (ip.parse().unwrap(), ms))
+                .collect(),
+            throughput: throughput
+                .into_iter()
+                .map(|(ip, bps)| (ip.parse().unwrap(), bps))
                 .collect(),
             measure_calls: std::sync::atomic::AtomicUsize::new(0),
             fail_from_call: std::sync::atomic::AtomicUsize::new(usize::MAX),
@@ -254,6 +270,11 @@ impl RouteProbe for FakeProbe {
             .iter()
             .find(|(candidate, _)| *candidate == ip)
             .and_then(|(_, ms)| *ms);
+        let throughput = self
+            .throughput
+            .iter()
+            .find(|(candidate, _)| *candidate == ip)
+            .and_then(|(_, bps)| *bps);
         Box::pin(async move {
             // 失败候选永久挂起：只有截止时间能让它退出
             if first_byte.is_none() {
@@ -264,7 +285,7 @@ impl RouteProbe for FakeProbe {
                 source,
                 connect_ms: first_byte_ms / 2,
                 first_byte_ms,
-                throughput_bps: None,
+                throughput_bps: throughput,
                 measured_at: Instant::now(),
             })
         })
@@ -325,5 +346,200 @@ async fn failed_measure_falls_back_and_keeps_stale_pin() {
     assert!(
         stale.is_some(),
         "重测失败时必须保留旧 pin，避免抖动期掉到不可信解析"
+    );
+}
+
+#[test]
+fn source_labels_are_stable() {
+    // 这三个字符串会直接出现在 /api/status 与控制台，改动等于改对外契约
+    assert_eq!(IpSource::Seed.as_str(), "seed");
+    assert_eq!(IpSource::SystemDns.as_str(), "system-dns");
+    assert_eq!(IpSource::Doh.as_str(), "doh");
+}
+
+#[tokio::test]
+async fn status_mode_label_covers_every_variant() {
+    // 光有 `engaged=false` 分不清「关了」和「没触发」，mode 字段必须各自如实
+    for (mode, label) in [
+        (GithubIpRouting::Off, "off"),
+        (GithubIpRouting::Auto, "auto"),
+        (GithubIpRouting::Always, "always"),
+    ] {
+        let status = router(mode).status().await;
+        assert_eq!(status.mode, label);
+        assert!(status.pins.is_empty());
+    }
+}
+
+#[test]
+fn is_public_rejects_private_loopback_and_mapped_forms() {
+    // 这个判断错了会把用户导到内网地址，属于安全边界而不是性能优化
+    assert!(is_public("140.82.112.3".parse().unwrap()));
+    assert!(is_public("2606:4700::1111".parse().unwrap()));
+    assert!(
+        is_public("::ffff:140.82.112.3".parse().unwrap()),
+        "IPv4-mapped 的公网地址应还原成 V4 后判定为可用"
+    );
+    assert!(
+        !is_public("::ffff:127.0.0.1".parse().unwrap()),
+        "IPv4-mapped 的回环地址必须拒绝"
+    );
+    assert!(!is_public("127.0.0.1".parse().unwrap()));
+    assert!(!is_public("10.0.0.1".parse().unwrap()));
+    assert!(!is_public("192.168.1.1".parse().unwrap()));
+    assert!(!is_public("::1".parse().unwrap()));
+    assert!(!is_public("fd00::1".parse().unwrap()));
+    assert!(!is_public("239.1.2.3".parse().unwrap()), "组播地址不可用");
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_candidates_fall_back_to_system_dns() {
+    // 采集全空（DNS/DoH 都没回来）时必须立刻交回系统 DNS，不能阻塞等预算耗尽
+    let probe = FakeProbe::new(vec![], vec![]);
+    let router = IpRouter::with_probe(GithubIpRouting::Always, probe);
+    assert!(router.ensure_fresh("github.com").await.is_none());
+    assert!(router.pin("github.com").await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_pin_and_no_usable_candidate_returns_none() {
+    // 没有旧 pin 且实测全失败：回退系统 DNS，而不是塞一个不可用的 IP
+    let probe = FakeProbe::new(vec!["140.82.112.3"], vec![("140.82.112.3", None)]);
+    probe.fail_after(0);
+    let router = IpRouter::with_probe(GithubIpRouting::Always, probe);
+    assert!(router.ensure_fresh("github.com").await.is_none());
+    assert!(router.status().await.pins.is_empty());
+}
+
+#[tokio::test]
+async fn ensure_fresh_rejects_non_whitelisted_hosts() {
+    // `pin()` 有 is_engaged 短路，这里直接打 ensure_fresh，确保白名单检查本身在
+    let router = router(GithubIpRouting::Always);
+    assert!(router.ensure_fresh("example.com").await.is_none());
+    assert!(router
+        .ensure_fresh("raw.githubusercontent.com.evil.test")
+        .await
+        .is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn low_throughput_candidates_lose_to_slower_but_fatter_pipes() {
+    // 首包最快但带宽只有 64 KiB/s 的候选必须被刷掉：大文件下载看的是吞吐，
+    // 只按首包选会挑出一握手就通、下载却卡死的 IP
+    let probe = FakeProbe::with_throughput(
+        vec!["140.82.112.3", "140.82.113.3"],
+        vec![("140.82.112.3", Some(30)), ("140.82.113.3", Some(200))],
+        vec![
+            ("140.82.112.3", Some(64 * 1024)),
+            ("140.82.113.3", Some(2 * 1024 * 1024)),
+        ],
+    );
+    let router = IpRouter::with_probe(GithubIpRouting::Always, probe);
+    let pin = router
+        .ensure_fresh("github.com")
+        .await
+        .expect("带宽达标的候选必须被选中");
+    assert_eq!(pin.ip.to_string(), "140.82.113.3");
+}
+
+#[tokio::test(start_paused = true)]
+async fn throughput_above_the_floor_is_kept() {
+    // 两条都过阈值时仍按首包选，确保过滤器不是"把所有带吞吐的候选都丢掉"
+    let probe = FakeProbe::with_throughput(
+        vec!["140.82.112.3", "140.82.113.3"],
+        vec![("140.82.112.3", Some(30)), ("140.82.113.3", Some(200))],
+        vec![
+            ("140.82.112.3", Some(512 * 1024)),
+            ("140.82.113.3", Some(2 * 1024 * 1024)),
+        ],
+    );
+    let router = IpRouter::with_probe(GithubIpRouting::Always, probe);
+    let pin = router.ensure_fresh("github.com").await.expect("issue");
+    assert_eq!(pin.ip.to_string(), "140.82.112.3");
+}
+
+#[tokio::test]
+async fn fixed_dns_pins_the_candidate_and_leaves_the_port_to_the_connector() {
+    // 这条约定写错了会连到 :0：端口必须由 reqwest 的 connector 按 URL 补齐
+    let dns = FixedDns("140.82.112.3".parse().unwrap());
+    let name: Name = "github.com".parse().unwrap();
+    let addrs = dns.resolve(name).await.expect("固定解析不会失败");
+    let resolved: Vec<_> = addrs.collect();
+    assert_eq!(resolved.len(), 1, "只应返回被钉住的那一个地址");
+    assert_eq!(resolved[0].ip().to_string(), "140.82.112.3");
+    assert_eq!(resolved[0].port(), 0, "端口交给 connector 补齐");
+}
+
+#[tokio::test]
+async fn host_lock_survives_a_poisoned_registry() {
+    let router = router(GithubIpRouting::Always);
+    // 另起线程持锁后 panic，让注册表中毒：一次 panic 不该让选路永久卡死。
+    // 这会往 stderr 打一行 panic 输出，属预期噪音。
+    let shared = Arc::clone(&router);
+    let _ = std::thread::spawn(move || {
+        let _guard = shared.refreshing.lock().expect("首次加锁不会中毒");
+        panic!("刻意让刷新注册表中毒");
+    })
+    .join();
+
+    let lock = router.host_lock("github.com");
+    let _guard = lock.lock().await;
+    // 中毒后仍应是同一把锁，否则单飞会退化成每次新建锁
+    assert!(Arc::ptr_eq(&lock, &router.host_lock("github.com")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiter_reuses_a_pin_written_while_it_waited_for_the_lock() {
+    // 单飞的第二种命中路径：等锁期间别人已经写好 pin，醒来后不该再测一次
+    let probe = FakeProbe::new(vec!["140.82.112.3"], vec![("140.82.112.3", Some(40))]);
+    let router = IpRouter::with_probe(
+        GithubIpRouting::Always,
+        Arc::clone(&probe) as Arc<dyn RouteProbe>,
+    );
+
+    // 占住该域名的刷新锁，模拟"另一个调用者正在刷新"
+    let lock = router.host_lock("github.com");
+    let guard = lock.lock().await;
+
+    let waiter = {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move { router.ensure_fresh("github.com").await })
+    };
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    router.pins.write().await.insert(
+        "github.com".into(),
+        Pin {
+            ip: "140.82.112.3".parse().unwrap(),
+            source: IpSource::Seed,
+            connect_ms: 20,
+            first_byte_ms: 40,
+            throughput_bps: None,
+            measured_at: Instant::now(),
+        },
+    );
+    drop(guard);
+
+    let got = waiter.await.unwrap().expect("应复用等锁期间写入的 pin");
+    assert_eq!(got.ip.to_string(), "140.82.112.3");
+    assert_eq!(
+        probe
+            .measure_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "已有新鲜 pin 时不应再实测"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn measure_returns_none_for_an_unreachable_candidate() {
+    // 候选 IP 连不上时必须干净地返回 None（由调用方决定保旧还是回退），
+    // 不能 panic、也不能伪造一个 Pin 把坏 IP 钉住。
+    // 用 240.0.0.0（保留地址，必不通）而不是 127.0.0.1，避免依赖"本机没监听 443"。
+    let unreachable: IpAddr = "240.0.0.1".parse().unwrap();
+    assert!(
+        measure("github.com", unreachable, IpSource::Seed)
+            .await
+            .is_none(),
+        "不可达候选必须返回 None"
     );
 }

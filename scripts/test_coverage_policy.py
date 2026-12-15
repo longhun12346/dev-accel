@@ -15,7 +15,8 @@ class CoveragePolicyTests(unittest.TestCase):
         data = {"data": [{
             "totals": {"lines": dict(metric), "regions": dict(metric)},
             "files": [{"filename": f"/workspace/src/{name}", "summary": {
-                "lines": dict(metric), "regions": dict(metric)}} for name in sorted(policy.CRITICAL)],
+                "lines": dict(metric), "regions": dict(metric)}}
+                for name in sorted(policy.CRITICAL | set(policy.EXEMPT_IO))],
         }]}
         if change:
             change(data["data"][0])
@@ -38,6 +39,25 @@ class CoveragePolicyTests(unittest.TestCase):
             data["files"][0]["summary"]["lines"] = {"count": 100, "covered": 60, "percent": 60}
         _, failures = policy.check(self.report(lower))
         self.assertTrue(failures)
+
+    def test_stale_exemption_is_not_silently_ignored(self):
+        # 豁免文件被改名/删除后忘了更新表，必须报错，否则豁免会变成幽灵条目
+        def drop_exempt(data):
+            data["files"] = [f for f in data["files"]
+                             if not any(f["filename"].endswith(name) for name in policy.EXEMPT_IO)]
+        with self.assertRaises(ValueError):
+            policy.check(self.report(drop_exempt))
+
+    def test_exempt_io_file_does_not_block_but_stays_visible(self):
+        # 豁免的是 I/O 层：覆盖率低不该阻断，但数值必须进 summary 供追踪
+        def lower_exempt(data):
+            for entry in data["files"]:
+                if any(entry["filename"].endswith(name) for name in policy.EXEMPT_IO):
+                    entry["summary"]["lines"] = {"count": 100, "covered": 5, "percent": 5}
+        summary, failures = policy.check(self.report(lower_exempt))
+        self.assertEqual(failures, [])
+        for name in policy.EXEMPT_IO:
+            self.assertIn(f"exempt_{name}", summary)
 
     def test_global_floor_still_counts_uncovered_native_implementation(self):
         def lower(data):

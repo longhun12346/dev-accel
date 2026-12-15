@@ -165,7 +165,9 @@
 
 FastGithub 的思路值得借鉴的部分只有一个观察：**解析被污染时，问题不是「域名不可达」，而是「拿到一组连不上或连错的 IP」**。其余协议层混淆手法（域名前置、ECH、DoH 全接管系统解析）都与本项目「可回滚、不越权」的边界冲突，因此不采用。
 
-**实现位置**：`src/core/github_ip.rs`（选路）、`src/core/network.rs`（`RouteDns`）、`src/gateway/server.rs`（失效重试）。
+**实现位置**：`src/core/github_ip.rs`（选路决策）、`src/core/github_ip_live.rs`（DNS/DoH 采集与 TCP+TLS 实测）、`src/core/network.rs`（`RouteDns`）、`src/gateway/server.rs`（失效重试）。
+
+决策逻辑与 I/O 分开存放是有意的：前者是可测的（合并、打分、预算、单飞、状态），后者必须有真实网络才能跑。混在一个文件里，要么让覆盖率被 I/O 拖到 60% 以下从而不敢进门禁，要么为了数字写无意义的断言。拆开之后 `github_ip.rs` 纳入 `check-coverage.py` 的 `CRITICAL`（行覆盖 98%），`github_ip_live.rs` 登记在 `EXEMPT_IO`——豁免但继续跟踪趋势，且文件缺失会直接让门禁报错。
 
 #### 分层与数据流
 
