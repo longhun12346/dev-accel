@@ -4,11 +4,26 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # 补丁与小版本合成一个 PR；大版本仍然单独来，便于逐个评估
+      npm-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # 只合补丁：0.x 的 "minor" 往往等于 API 改写（本轮 rcgen 0.13→0.14、
+      # windows-sys 0.61→0.101 都是 minor），必须单独一个 PR 才看得清
+      cargo-patch:
+        patterns: ["*"]
+        update-types: ["patch"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # action 升级是机械替换 SHA，一批走一个 PR 即可，顺带共用一次 CI
+      github-actions:
+        patterns: ["*"]
