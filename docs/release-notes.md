@@ -14,7 +14,7 @@
 
 ## 下载
 
-- Windows x86_64：ZIP 压缩包或独立 `dev-accel.exe`。
+- Windows x86_64：ZIP 压缩包（解压后为单个 `dev-accel.exe`，无需安装）。
 - Linux x86_64：`linux-x86_64.tar.gz`，GNU/Linux 构建。
 - macOS Apple Silicon：`macos-arm64.tar.gz`。
 - macOS Intel：`macos-x86_64.tar.gz`。
