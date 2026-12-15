@@ -14,10 +14,9 @@
 
 use crate::env::config::GithubIpRouting;
 use futures_util::stream::{self, StreamExt};
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::{
     collections::{BTreeMap, HashMap},
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -27,24 +26,28 @@ use std::{
 use tokio::sync::RwLock;
 use tracing::{debug, info};
 
+#[path = "github_ip_live.rs"]
+mod live;
+pub(crate) use live::LiveProbe;
+
 /// 候选采集（系统 DNS + DoH）的总预算。它和实测预算之和必须明显小于
 /// reqwest 的 connect_timeout(5s)，否则解析还没结束，连接就已经被判超时，
 /// 触发「超时 → 丢 pin → 重测」的放大回路。
-const CANDIDATE_BUDGET: Duration = Duration::from_millis(1500);
+pub(crate) const CANDIDATE_BUDGET: Duration = Duration::from_millis(1500);
 /// 单轮实测的总预算：到点就拿已完成的结果排序，不丢弃
 const MEASURE_BUDGET: Duration = Duration::from_millis(2500);
 /// 单个候选的连接 / 请求超时
-const MEASURE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const MEASURE_TIMEOUT: Duration = Duration::from_secs(2);
 /// 测吞吐时最多读这么多字节，避免为选路消耗用户流量
-const MEASURE_BODY_LIMIT: usize = 32 * 1024;
+pub(crate) const MEASURE_BODY_LIMIT: usize = 32 * 1024;
 /// 低于这个吞吐的候选直接淘汰（沿用探针侧的直觉阈值）
 const MIN_THROUGHPUT_BPS: u64 = 256 * 1024;
 /// 超过这个字节数才算出了可信的吞吐，否则留空不猜
-const MIN_THROUGHPUT_SAMPLE: usize = 16 * 1024;
+pub(crate) const MIN_THROUGHPUT_SAMPLE: usize = 16 * 1024;
 const MEASURE_CONCURRENCY: usize = 4;
 const PIN_TTL: Duration = Duration::from_secs(600);
-const DNS_TIMEOUT: Duration = Duration::from_millis(900);
-const DOH_TIMEOUT: Duration = Duration::from_millis(1200);
+pub(crate) const DNS_TIMEOUT: Duration = Duration::from_millis(900);
+pub(crate) const DOH_TIMEOUT: Duration = Duration::from_millis(1200);
 
 /// 编译期内置种子 IP：只作为首启与 DNS 全灭时的兜底候选。
 ///
@@ -163,29 +166,6 @@ pub(crate) trait RouteProbe: Send + Sync {
         ip: IpAddr,
         source: IpSource,
     ) -> ProbeFuture<'a, Option<Pin>>;
-}
-
-pub(crate) struct LiveProbe;
-
-impl RouteProbe for LiveProbe {
-    fn candidates<'a>(&'a self, host: &'a str) -> ProbeFuture<'a, Vec<(IpAddr, IpSource)>> {
-        Box::pin(async move {
-            // 网络来源单独设预算：即使 DNS/DoH 全都慢，本地种子仍然可用
-            let network = tokio::time::timeout(CANDIDATE_BUDGET, network_candidates(host))
-                .await
-                .unwrap_or_default();
-            merge_candidates(network, local_candidates(host))
-        })
-    }
-
-    fn measure<'a>(
-        &'a self,
-        host: &'a str,
-        ip: IpAddr,
-        source: IpSource,
-    ) -> ProbeFuture<'a, Option<Pin>> {
-        Box::pin(async move { measure(host, ip, source).await })
-    }
 }
 
 pub struct IpRouter {
@@ -403,11 +383,6 @@ fn local_candidates(host: &str) -> Vec<(IpAddr, IpSource)> {
 }
 
 /// 网络来源：系统 DNS 与两个 DoH 服务并发查询，任一可用即合并
-async fn network_candidates(host: &str) -> Vec<(IpAddr, IpSource)> {
-    let (system, doh) = tokio::join!(system_candidates(host), doh_candidates(host));
-    system.into_iter().chain(doh).collect()
-}
-
 /// 三源并集后去重；同一 IP 保留更权威的来源标注（系统 DNS > DoH > 种子）。
 ///
 /// 用显式优先级而不是"后来者覆盖"，避免合并顺序一变标注就变。
@@ -444,52 +419,6 @@ fn seed_ips(host: &str) -> Vec<IpAddr> {
         .collect()
 }
 
-async fn system_candidates(host: &str) -> Vec<(IpAddr, IpSource)> {
-    let lookup = tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, 443))).await;
-    match lookup {
-        Ok(Ok(addrs)) => addrs.map(|addr| (addr.ip(), IpSource::SystemDns)).collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// DoH 结果同样只是候选，必须过实测；两个服务商**并发**查询。
-///
-/// 串行版本最坏要等 2 个 4s，比连接超时还长，正是那条放大回路的源头。
-async fn doh_candidates(host: &str) -> Vec<(IpAddr, IpSource)> {
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .timeout(DOH_TIMEOUT)
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return Vec::new(),
-    };
-    let cloudflare_url = format!("https://1.1.1.1/dns-query?name={host}&type=A");
-    let alidns_url = format!("https://dns.alidns.com/resolve?name={host}&type=A");
-    let cloudflare = doh_query(&client, &cloudflare_url);
-    let alidns = doh_query(&client, &alidns_url);
-    let (a, b) = tokio::join!(cloudflare, alidns);
-    a.into_iter()
-        .chain(b)
-        .map(|ip| (ip, IpSource::Doh))
-        .collect()
-}
-
-async fn doh_query(client: &reqwest::Client, url: &str) -> Vec<IpAddr> {
-    let Ok(resp) = client
-        .get(url)
-        .header("accept", "application/dns-json")
-        .send()
-        .await
-    else {
-        return Vec::new();
-    };
-    let Ok(body) = resp.text().await else {
-        return Vec::new();
-    };
-    parse_doh_answers(&body)
-}
-
 /// 兼容 Cloudflare（`Answer[].data`）与阿里（同结构）两种 JSON 形状
 fn parse_doh_answers(body: &str) -> Vec<IpAddr> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
@@ -507,77 +436,6 @@ fn parse_doh_answers(body: &str) -> Vec<IpAddr> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// 用固定 DNS 的临时 client 实测单个候选：证书仍按 `host` 校验
-async fn measure(host: &str, ip: IpAddr, source: IpSource) -> Option<Pin> {
-    let started = Instant::now();
-    let tcp = tokio::time::timeout(
-        MEASURE_TIMEOUT,
-        tokio::net::TcpStream::connect(SocketAddr::new(ip, 443)),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let connect_ms = started.elapsed().as_millis() as u64;
-    drop(tcp);
-
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .dns_resolver(Arc::new(FixedDns(ip)))
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(MEASURE_TIMEOUT)
-        .read_timeout(MEASURE_TIMEOUT)
-        // 这里的总时限是刻意的：选路只测"首包能不能来"，不做长传输
-        .timeout(MEASURE_TIMEOUT)
-        .build()
-        .ok()?;
-    let first = Instant::now();
-    let mut resp = client
-        .get(format!("https://{host}/"))
-        .header(reqwest::header::RANGE, "bytes=0-32767")
-        .send()
-        .await
-        .ok()?;
-    let first_byte_ms = first.elapsed().as_millis() as u64;
-
-    let mut read = 0usize;
-    let body_started = Instant::now();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        read += chunk.len();
-        if read >= MEASURE_BODY_LIMIT || body_started.elapsed() >= MEASURE_TIMEOUT {
-            break;
-        }
-    }
-    let elapsed = body_started.elapsed();
-    let throughput_bps = (read >= MIN_THROUGHPUT_SAMPLE)
-        .then(|| {
-            (read as u64)
-                .saturating_mul(8)
-                .saturating_mul(1000)
-                .checked_div(elapsed.as_millis().max(1) as u64)
-        })
-        .flatten();
-
-    Some(Pin {
-        ip,
-        source,
-        connect_ms,
-        first_byte_ms,
-        throughput_bps,
-        measured_at: Instant::now(),
-    })
-}
-
-/// 把候选 IP 钉死给 reqwest 用：TLS 的 SNI 与证书校验仍然按原域名进行
-struct FixedDns(IpAddr);
-
-impl Resolve for FixedDns {
-    fn resolve(&self, _name: Name) -> Resolving {
-        // 端口由 reqwest 的 connector 按 URL 补齐（与 SystemDns 一致）
-        let addr = SocketAddr::new(self.0, 0);
-        Box::pin(async move { Ok(Box::new(std::iter::once(addr)) as Addrs) })
-    }
 }
 
 /// 判断一次转发失败是否属于"选路可以再试一次"的类别
