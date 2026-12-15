@@ -55,7 +55,7 @@ system-configuration = "0.8"
 plist = "1"
 core-foundation = "0.10"
 winit = { version = "0.30", default-features = false }
-tray-icon = { version = "0.27", default-features = false }
+tray-icon = { version = "0.28", default-features = false }
 image = { version = "0.25", default-features = false, features = ["ico"] }
 libc = "0.2"
 libproc = "0.14"
@@ -66,7 +66,7 @@ ksni = "0.3.8"
 image = { version = "0.25", default-features = false, features = ["ico"] }
 
 [target.'cfg(windows)'.dependencies]
-tray-icon = { version = "0.27", default-features = false }
+tray-icon = { version = "0.28", default-features = false }
 winreg = "0.56"
 windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
