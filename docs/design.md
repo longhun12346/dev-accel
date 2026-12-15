@@ -202,7 +202,8 @@ reqwest Client
 
 #### 缓存、失效与模式
 
-- TTL 10 分钟，单飞刷新（整轮刷新串行，避免同一 host 并发重复测量）；
+- TTL 10 分钟，**按域名单飞**（同一 host 同时只有一轮测量；早期版本用一把全局锁，会让 5 个白名单域名互相排队，第一个域名解析慢就把其余四个一起拖过连接超时）；
+- 预算是硬约束：候选采集 `CANDIDATE_BUDGET` 1.5s、实测 `MEASURE_BUDGET` 2.5s，两者之和必须明显小于 reqwest 的 `connect_timeout`（5s，含 DNS）。实测用绝对截止时间**逐项**判定，到点只放弃未完成的候选，已完成的结果照常参与排序；
 - 重测失败**保留旧 pin 并标 stale**，避免抖动期直接从「固定 IP」掉到「可能被污染的解析」；
 - 请求层遇 `tcp-*` / `tls-*` 失败 → `invalidate(host)` + 退避 50 ms 重试一次，仍失败才进镜像池；这类失败不计入镜像节点账（那是加速站的账）。
 
@@ -214,7 +215,9 @@ reqwest Client
 | `off` | 完全关闭，回到系统 DNS |
 | `always` | 始终选路（怀疑解析被污染但直连偶发可用时用） |
 
-`/api/status` 的 `github_ip` 字段暴露 `host / ip / source / connect_ms / first_byte_ms / throughput_bps / age_secs / stale`，控制台体检区显示为「github.com → 140.82.x.x（seed，首包 87 ms）」。配置只在启动时读取，改动需重启网关。
+`/api/status` 的 `github_ip` 是 `{mode, engaged, pins}`：`mode` 为 `auto/off/always`，`engaged` 表示当前是否真的在选路，`pins` 里每项包含 `host / ip / source / connect_ms / first_byte_ms / throughput_bps / age_secs / stale`。只有 pin 列表时无法区分「`off`」「`auto` 未触发」「已启用但 pin 过期」三种状态，所以三者一起返回；控制台相应显示为「自动：github.com → 140.82.x.x（seed，首包 87 ms）」或「自动：未触发（走系统 DNS）」。配置只在启动时读取，改动需重启网关。
+
+失效路径只有一条：`send_forward` 的错误出口按「白名单 + 443」判定 `dns-fail / tcp-timeout / tcp-reset / tls-fail`，命中就 `invalidate` 并让下一次连接重测。因此网页、API、下载、镜像所有转发路径都被覆盖，而不是只有加速分支；镜像域名不命中白名单，天然不受影响。
 
 #### 已知边界
 
