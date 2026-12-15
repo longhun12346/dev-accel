@@ -30,7 +30,7 @@ async fn proxy_fixture(
     handler: impl Fn(Request<hyper::body::Incoming>) -> Response<TestBody> + Send + Sync + 'static,
     mirror: Option<String>,
 ) -> ProxyFixture {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::gateway::tls::crypto_provider().install_default();
     let ca = LocalCaBundle::generate().unwrap();
     let origin_root = ca.root_cert_pem.clone();
     let config = TlsCertCache::new(ca)
@@ -267,9 +267,13 @@ async fn connect_tls_rejects_a_certificate_name_mismatch_before_http_dispatch() 
         .add(CertificateDer::from_pem_slice(&root).unwrap())
         .unwrap();
     let client = tokio_rustls::TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            crate::gateway::tls::crypto_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
     ));
     let result = client
         .connect(

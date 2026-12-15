@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn test_tls_cert_cache_whitelist() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto_provider().install_default();
     let ca = LocalCaBundle::generate().unwrap();
     let cache = TlsCertCache::new(ca);
 
@@ -23,7 +23,7 @@ async fn mitm_chain_validates_against_root_and_binds_sni() {
     use tokio::net::{TcpListener, TcpStream};
     use tokio_rustls::TlsAcceptor;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto_provider().install_default();
     let ca = LocalCaBundle::generate().unwrap();
     let root_pem = ca.root_cert_pem.clone();
     let cache = Arc::new(TlsCertCache::new(ca));
@@ -46,9 +46,13 @@ async fn mitm_chain_validates_against_root_and_binds_sni() {
         .add(CertificateDer::from_pem_slice(root_pem.as_bytes()).unwrap())
         .unwrap();
     let client = tokio_rustls::TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            crate::gateway::tls::crypto_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
     ));
 
     let ok = client
