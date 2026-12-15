@@ -4,7 +4,7 @@
 2. Cargo.toml 和 Cargo.lock 中的项目版本必须与 Tag 去掉 `v` 后完全一致，例如 `0.1.0-preview.4`；同步更新 `docs/release-notes.md`，说明本次变化与已知限制。
 3. 等待 main 上该提交的 CI 和 Security 全部通过，再创建 annotated Tag 并推送。Release 工作流验证 Tag 提交属于 main，使用与 CI 一致的 Node/Go/Python 环境重新测试并构建四平台产物，Go 用例必须使用真实 SDK。
 4. 仓库维护者在 GitHub 的 `release` 环境审批发布。含 `-` 的版本自动标记为 prerelease，不设为 latest。
-5. 发布后下载四平台包和 SHA256SUMS.txt，逐项验证。不要重写已发布 Tag；有问题发布下一预览版本。
+5. 发布后核对资产：应为 4 个平台包 + `SHA256SUMS.txt` 共 5 个，不应出现裸 `dev-accel.exe`（它和 Windows 包内容重复）。逐个下载并校验 sha256。不要重写已发布 Tag；有问题发布下一预览版本。
 
 main 已启用状态检查、PR、对话解决和禁止强推门禁。Actions 权限限制为只读默认、固定 SHA 和指定维护者 Action。Dependabot 每周更新 Cargo / Actions / npm，开启漏洞告警与自动安全修复。
 

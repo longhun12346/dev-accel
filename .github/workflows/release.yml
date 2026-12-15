@@ -62,8 +62,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/dev-accel.exe dist/
-          Compress-Archive -Path dist/dev-accel.exe, README.md, LICENSE -DestinationPath "dist/dev-accel-$env:GITHUB_REF_NAME-windows-x86_64.zip"
+          # Archive straight from the build directory: copying the exe into dist
+          # would publish a second, loose copy of the binary (7.9 MB, versus
+          # 3.4 MB zipped) because publish uploads dist/* as-is.
+          Compress-Archive -Path target/${{ matrix.target }}/release/dev-accel.exe, README.md, LICENSE -DestinationPath "dist/dev-accel-$env:GITHUB_REF_NAME-windows-x86_64.zip"
       - name: Package macOS
         if: runner.os == 'macOS'
         run: |
@@ -97,9 +99,12 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Hash all release assets
+      - name: Hash the shipped archives
         working-directory: dist
-        run: sha256sum -- * > SHA256SUMS.txt
+        # Hash exactly the files that get uploaded, not everything in dist:
+        # otherwise a stray binary would appear in the checksum list without
+        # an asset to match it.
+        run: sha256sum -- *.tar.gz *.zip > SHA256SUMS.txt
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           body_path: docs/release-notes.md
@@ -107,4 +112,9 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
-          files: dist/*
+          # Explicit patterns rather than dist/*: only archives and the checksum
+          # file ship, so a stray loose binary can never leak into a release.
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt
