@@ -109,9 +109,17 @@ CI 新增独立 Windows coverage job、JSON/HTML artifact 与门槛，浏览器 
 | R10 / P2 PID 身份 | Linux 旧快照 start time 不匹配：离线恢复、启动恢复；活着的无关 PID 不能被 runtime 当作网关 | `regression_offline_restore_uses_pid_and_start_time`、`regression_startup_recovers_a_snapshot_with_a_reused_pid`、`regression_stale_runtime_does_not_identify_an_unrelated_live_process_as_gateway` |
 | R11 / P2 平台开关禁用 | 在真实 jsdom DOM 中执行内置 HTML/JS，刷新后不支持的 PAC/自启动仍禁用 | `tests/web/dashboard.test.cjs` 的两项 `regression:` 用例 |
 | R12 / P2 GitHub 直连选路 | 白名单门禁（非白名单 host 与 `api.github.com` 永不 pin）、`off/auto/always` 三种模式门禁与 `status().mode` 标签、`invalidate` 清 pin 并进入选路、种子 IP 必须公网且只覆盖白名单、`is_public` 拒绝私网/回环/组播/IPv4-mapped 内网、DoH 只取 A 记录、排序键偏好首包、**吞吐低于 `MIN_THROUGHPUT_BPS` 的候选被刷掉**、stale 标记与 `is_routing_failure` 类别识别、**截止时间保留已完成候选**、同一域名只测一次、等锁期间写入的 pin 被复用、重测失败保留旧 pin、无缓存且实测全失败时回退系统 DNS、空候选立即回退、刷新锁中毒后仍可用、`FixedDns` 端口交给 connector、不可达候选返回 `None` | `core::github_ip::tests::*`（29 项） |
+| R13 / P2 直连 RST 的恢复 | 建连后才被 RST（Windows `10054`、`ECONNRESET`、broken pipe）同样归类为 `tcp-reset` 以触发换点；GET/HEAD 且请求体可重放时换 IP 重试一次，第二次成功则不给浏览器 502；POST 等非幂等请求不重试 | `failure_markers_map_to_stable_kinds`（post-connect 分支）、`direct_recovers_from_one_reset_without_surfacing_502`、`direct_never_retries_a_post` |
 
 原先断言“镜像 404 是权威结果”的单元测试已替换为正确的容灾契约，而非同时保留互相冲突的
 两个测试。
+
+R13 的背景是一次真机实测：浏览器打开 `github.com/<user>` 时连续两次 `DIRECT 502`，页面显示
+`connection error: 远程主机强迫关闭了一个现有的连接。(os error 10054)`。两个问题叠在一起——
+`reqwest` 只在建连阶段置 `is_connect()`，建连之后被 RST 会落成 `request-err`，而 `request-err`
+不在换点集合里，于是 pin 一直指向坏 IP，直到 `PIN_TTL` 到期才自愈；同时单次 RST 也没有任何重试，
+直接把 502 甩给了浏览器。现在分类器先看重置标记（不看阶段），并由 `forward_raw` 对幂等且体可重放的
+请求换点重试一次；`DirectBody::Stream`（大请求体）与非 GET/HEAD 仍然不重试，避免重放副作用。
 
 R12 的覆盖边界需要说明：`RouteProbe` 把候选采集与单点实测抽成了可注入的依赖，单测用固定
 fixture 覆盖**门禁、去重、排序、吞吐过滤、截止时间、单飞与失效保留**。

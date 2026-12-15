@@ -661,9 +661,9 @@ impl GatewayServer {
         };
         if let Some(reason) = direct_reason {
             let body = if body.is_end_stream() {
-                reqwest::Body::from(Bytes::new())
+                DirectBody::Empty
             } else {
-                reqwest::Body::wrap_stream(body.into_data_stream())
+                DirectBody::Stream(reqwest::Body::wrap_stream(body.into_data_stream()))
             };
             let resp = self.forward_raw(method, url, headers, body).await;
             self.traffic
@@ -702,7 +702,12 @@ impl GatewayServer {
             RouteDecision::Direct(reason) => {
                 info!(target = %crate::gateway::traffic::redact_target(target_url), reason, "github request forced direct");
                 let resp = self
-                    .forward_raw(method, target_url, headers, body_bytes)
+                    .forward_raw(
+                        method,
+                        target_url,
+                        headers,
+                        DirectBody::Buffered(body_bytes),
+                    )
                     .await;
                 self.traffic
                     .push(
@@ -834,11 +839,16 @@ impl GatewayServer {
                             "direct-and-mirrors-failed",
                         )
                         .await;
-                    return Self::direct_error(reason);
+                    return Self::direct_error(reason, 1);
                 }
                 warn!(target = %crate::gateway::traffic::redact_target(target_url), "all mirrors failed, falling back to direct");
                 let resp = self
-                    .forward_raw(method, target_url, headers, body_bytes)
+                    .forward_raw(
+                        method,
+                        target_url,
+                        headers,
+                        DirectBody::Buffered(body_bytes),
+                    )
                     .await;
                 self.traffic
                     .push(
@@ -1007,27 +1017,117 @@ impl GatewayServer {
         method: &Method,
         url: &str,
         req_headers: &hyper::HeaderMap,
-        body: impl Into<reqwest::Body>,
+        body: DirectBody,
     ) -> Response<GatewayBody> {
-        match self
-            .send_forward(method, url, req_headers, body, false)
-            .await
-        {
-            Ok(resp) => Self::routed(resp, "DIRECT"),
-            Err((_, reason)) => Self::direct_error(reason),
+        let (mut request_body, replay) = body.into_parts();
+        // 幂等且请求体可重放的请求，遇到运输层失败换一次 IP 再试。
+        // 把单次 RST 直接变成 502 甩给浏览器是这类报错最难看的地方：
+        // 同机另一个 IP 往往立刻就能通。
+        let max_attempts = if Self::idempotent(method) && replay.is_some() {
+            2
+        } else {
+            1
+        };
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match self
+                .send_forward(method, url, req_headers, request_body, false)
+                .await
+            {
+                Ok(resp) => return Self::routed(resp, "DIRECT"),
+                Err((_, reason)) => {
+                    if attempts >= max_attempts || !Self::retryable_transport(&reason) {
+                        return Self::direct_error(reason, attempts);
+                    }
+                    let Some(bytes) = &replay else {
+                        return Self::direct_error(reason, attempts);
+                    };
+                    // 必须 await 失效：只 spawn 会和重试赛跑，重试很可能又拿到同一个坏 pin。
+                    self.invalidate_routing(url, &reason).await;
+                    tokio::time::sleep(DIRECT_RETRY_BACKOFF).await;
+                    request_body = reqwest::Body::from(bytes.clone());
+                }
+            }
         }
     }
 
-    fn direct_error(reason: String) -> Response<GatewayBody> {
+    fn idempotent(method: &Method) -> bool {
+        matches!(*method, Method::GET | Method::HEAD)
+    }
+
+    /// `reason` 形如 `tcp-reset: ...`，只看短码判断是否值得换 IP 重试。
+    fn retryable_transport(reason: &str) -> bool {
+        matches!(
+            reason.split(':').next().unwrap_or_default().trim(),
+            "dns-fail" | "tcp-timeout" | "tcp-reset" | "tls-fail"
+        )
+    }
+
+    /// 同步等待选路丢弃该域名的 pin，供重试路径使用。
+    async fn invalidate_routing(&self, url: &str, reason: &str) {
+        if !Self::retryable_transport(reason) {
+            return;
+        }
+        let Some(router) = self.scheduler.ip_router() else {
+            return;
+        };
+        let Ok(parsed) = reqwest::Url::parse(url) else {
+            return;
+        };
+        if parsed.port_or_known_default() != Some(443) {
+            return;
+        }
+        let Some(host) = parsed.host_str() else {
+            return;
+        };
+        if crate::gateway::github::GITHUB_WHITELIST_HOSTS.contains(&host) {
+            router.invalidate(host).await;
+        }
+    }
+
+    fn direct_error(reason: String, attempts: usize) -> Response<GatewayBody> {
+        let retried = if attempts > 1 {
+            "（已换 IP 重试）"
+        } else {
+            ""
+        };
         Response::builder()
             .status(StatusCode::BAD_GATEWAY)
             .header(CONTENT_TYPE, "text/plain; charset=utf-8")
             .body(full_body(Bytes::from(format!(
-                "direct forward failed: {reason}"
+                "direct forward failed{retried}: {reason}\n\n\
+                 这是本机直连 GitHub 时的网络层失败（连接被重置或超时），不是镜像节点的问题。\n\
+                 可在面板「节点测速」重测后重试；若反复出现，请检查本机的系统代理或 VPN。"
             ))))
             .unwrap()
     }
 }
+
+/// 直连转发的请求体。区分「可重放」与「只能流一次」：
+/// 只有可重放的体才允许在运输层失败后重试，否则第二次请求会发出空 body。
+enum DirectBody {
+    Empty,
+    Buffered(Bytes),
+    Stream(reqwest::Body),
+}
+
+impl DirectBody {
+    fn into_parts(self) -> (reqwest::Body, Option<Bytes>) {
+        match self {
+            Self::Empty => (reqwest::Body::from(Bytes::new()), Some(Bytes::new())),
+            Self::Buffered(bytes) => {
+                let replay = bytes.clone();
+                (reqwest::Body::from(bytes), Some(replay))
+            }
+            Self::Stream(body) => (body, None),
+        }
+    }
+}
+
+/// 直连第一次被重置后，换 IP 重试前的短暂等待，
+/// 给路由表的失效写入与 DNS 重新解析留出时间，同时不让用户等太久。
+const DIRECT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(120);
 
 fn json_response(status: StatusCode, val: serde_json::Value) -> Response<GatewayBody> {
     Response::builder()

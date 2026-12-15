@@ -536,6 +536,23 @@ fn classify_error(e: &reqwest::Error) -> (&'static str, Option<String>) {
     (kind, Some(detail))
 }
 
+/// 连接被对端重置的标记。
+///
+/// `reqwest` 只在连接建立阶段才置 `is_connect()`；连接已经建好、正在发请求或
+/// 等响应头时被 RST，会被归成普通的 request/body 错误。但对选路来说这跟
+/// connect 阶段的 reset 没有区别——都是"这个 IP 现在不可用"，必须照样换点。
+/// 覆盖：Windows `10054` / "远程主机强迫关闭了一个现有的连接"、
+/// POSIX `ECONNRESET` / "Connection reset by peer"、以及半关闭写失败的 broken pipe。
+const RESET_MARKERS: &[&str] = &[
+    "reset",
+    "econnreset",
+    "10054",
+    "10053",
+    "broken pipe",
+    "connection aborted",
+    "强迫关闭",
+];
+
 /// 纯函数分类器：用固定的错误文本覆盖全部阶段，避免依赖真实网络时序。
 fn classify_markers(lower: &str, timeout: bool, connect: bool, body: bool) -> &'static str {
     if timeout {
@@ -544,6 +561,11 @@ fn classify_markers(lower: &str, timeout: bool, connect: bool, body: bool) -> &'
         } else {
             "first-byte-timeout"
         };
+    }
+    // 重置判定不看阶段：建连后被 RST 也要让选路丢掉这个 IP，否则 pin 会一直
+    // 指着坏点直到 TTL 到期（表现为同一域名的请求连续 502）。
+    if contains_any(lower, RESET_MARKERS) {
+        return "tcp-reset";
     }
     if connect {
         if contains_any(

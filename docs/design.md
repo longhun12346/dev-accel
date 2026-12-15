@@ -221,6 +221,8 @@ reqwest Client
 
 失效路径只有一条：`send_forward` 的错误出口按「白名单 + 443」判定 `dns-fail / tcp-timeout / tcp-reset / tls-fail`，命中就 `invalidate` 并让下一次连接重测。因此网页、API、下载、镜像所有转发路径都被覆盖，而不是只有加速分支；镜像域名不命中白名单，天然不受影响。
 
+`tcp-reset` 的判定不看阶段：`reqwest` 只在建连阶段置 `is_connect()`，建连之后被 RST 会落到 `request-err`，而这类「pin 上的 IP 已经死了」的情况必须照样换点，否则同一域名会连续 502 直到 `PIN_TTL` 到期。在此基础上 `forward_raw` 还会对幂等（GET/HEAD）且请求体可重放的直连请求换 IP 重试一次：第一次被重置时先 `invalidate` 再重连，把「一次抖动」挡在浏览器之外；`DirectBody::Stream` 与非幂等方法不重试。
+
 #### 已知边界
 
 - `measure()` 依赖真实 TLS 握手，暂无本地 fixture 覆盖，因此单测覆盖的是门禁、去重、排序与失效逻辑，不覆盖实测本身；
