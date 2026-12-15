@@ -76,3 +76,51 @@ fn intermediate_carries_name_constraints_and_signs_leaves() {
         .iter()
         .any(|ext| ext.oid.to_id_string() == "2.5.29.17" /* SAN */));
 }
+
+#[test]
+fn leaf_validity_is_bounded_by_the_persisted_intermediate() {
+    let bundle = LocalCaBundle::generate().expect("generate CA");
+    let (leaf_pem, _) = bundle
+        .issue_leaf_for_host("github.com")
+        .expect("issue leaf");
+
+    let inter_der = der(&bundle.intermediate_cert_pem);
+    let (_, inter) = x509_parser::parse_x509_certificate(inter_der.as_ref()).unwrap();
+    let leaf_der = der(&leaf_pem);
+    let (_, leaf) = x509_parser::parse_x509_certificate(leaf_der.as_ref()).unwrap();
+
+    let inter_before = inter.validity().not_before.to_datetime();
+    let inter_after = inter.validity().not_after.to_datetime();
+    let leaf_before = leaf.validity().not_before.to_datetime();
+    let leaf_after = leaf.validity().not_after.to_datetime();
+    assert!(
+        leaf_before >= inter_before && leaf_after <= inter_after,
+        "leaf 有效期 {leaf_before}..{leaf_after} 越出中间证书 {inter_before}..{inter_after}"
+    );
+    // Apple 平台要求 TLS 服务端证书不超过 825 天
+    assert!(leaf_after - leaf_before <= time::Duration::days(826));
+}
+
+#[test]
+fn refuses_to_issue_from_an_intermediate_without_name_constraints() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+    // 造一张合法但**没有** Name Constraints 的中间证书，冒充被篡改过的持久化 bundle
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    let key = KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+
+    let tampered = LocalCaBundle {
+        root_cert_pem: cert.pem(),
+        intermediate_cert_pem: cert.pem(),
+        intermediate_key_pem: key.serialize_pem(),
+    };
+    let err = tampered
+        .issue_leaf_for_host("github.com")
+        .expect_err("没有 Name Constraints 的中间证书必须被拒绝");
+    assert!(
+        err.to_string().contains("name constraints"),
+        "报错应指明 Name Constraints 缺失，实际：{err}"
+    );
+}
