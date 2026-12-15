@@ -223,6 +223,16 @@ reqwest Client
 
 `tcp-reset` 的判定不看阶段：`reqwest` 只在建连阶段置 `is_connect()`，建连之后被 RST 会落到 `request-err`，而这类「pin 上的 IP 已经死了」的情况必须照样换点，否则同一域名会连续 502 直到 `PIN_TTL` 到期。在此基础上 `forward_raw` 还会对幂等（GET/HEAD）且请求体可重放的直连请求换 IP 重试一次：第一次被重置时先 `invalidate` 再重连，把「一次抖动」挡在浏览器之外；`DirectBody::Stream` 与非幂等方法不重试。
 
+#### 面板与日志
+
+选路结果必须能看见，否则「有没有生效」只能靠猜。因此有三处出口：
+
+- **概览面板「GitHub 直连选路」**：模式徽标区分「已关闭 / 未触发 / 等待结果 / 已选路 N 个域名」四种状态，表格逐行给出域名、选路 IP、来源（seed/dns/doh）、建连、首包、吞吐与「多久前测量」；`stale` 的 pin 会额外标「已过期」。
+- **`POST /api/github-ip/refresh`**：面板「重测选路」按钮。只重测当前已 pin 的域名，走 `IpRouter::refresh()`——与请求失败时的 `invalidate()` 不同，它**不会**把 `auto` 模式置成 engaged，避免点一下按钮就悄悄打开一个本来没启用的开关。选路关闭时返回 `{"refreshed": [], "reason": "routing-disabled"}`。
+- **请求日志**：`TrafficRecord.ip` 记录该请求命中的 pin，DIRECT 行在徽标后显示地址（`DIRECT 140.82.112.3`）。只对直连路径填，镜像行不填；没有 pin（未启用/未触发/非白名单）时为 `null`，前端据此不加后缀而不是猜一个地址。
+
+日志里的 IP 来自路由表快照而非 socket 真实对端：min 程度上二者一致（pin 就是 DNS 解析结果），但若用户在测量后切换网络导致选路重测，日志显示的是当时 pin 的值。
+
 #### 已知边界
 
 - `measure()` 依赖真实 TLS 握手，暂无本地 fixture 覆盖，因此单测覆盖的是门禁、去重、排序与失效逻辑，不覆盖实测本身；

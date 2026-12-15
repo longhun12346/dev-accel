@@ -110,6 +110,7 @@ CI 新增独立 Windows coverage job、JSON/HTML artifact 与门槛，浏览器 
 | R11 / P2 平台开关禁用 | 在真实 jsdom DOM 中执行内置 HTML/JS，刷新后不支持的 PAC/自启动仍禁用 | `tests/web/dashboard.test.cjs` 的两项 `regression:` 用例 |
 | R12 / P2 GitHub 直连选路 | 白名单门禁（非白名单 host 与 `api.github.com` 永不 pin）、`off/auto/always` 三种模式门禁与 `status().mode` 标签、`invalidate` 清 pin 并进入选路、种子 IP 必须公网且只覆盖白名单、`is_public` 拒绝私网/回环/组播/IPv4-mapped 内网、DoH 只取 A 记录、排序键偏好首包、**吞吐低于 `MIN_THROUGHPUT_BPS` 的候选被刷掉**、stale 标记与 `is_routing_failure` 类别识别、**截止时间保留已完成候选**、同一域名只测一次、等锁期间写入的 pin 被复用、重测失败保留旧 pin、无缓存且实测全失败时回退系统 DNS、空候选立即回退、刷新锁中毒后仍可用、`FixedDns` 端口交给 connector、不可达候选返回 `None` | `core::github_ip::tests::*`（29 项） |
 | R13 / P2 直连 RST 的恢复 | 建连后才被 RST（Windows `10054`、`ECONNRESET`、broken pipe）同样归类为 `tcp-reset` 以触发换点；GET/HEAD 且请求体可重放时换 IP 重试一次，第二次成功则不给浏览器 502；POST 等非幂等请求不重试 | `failure_markers_map_to_stable_kinds`（post-connect 分支）、`direct_recovers_from_one_reset_without_surfacing_502`、`direct_never_retries_a_post` |
+| R14 / P2 选路可观测 | 面板四态（已关闭 / 未触发 / 等待结果 / 已选路）文案互不混淆、pin 明细含 IP 与首包、日志 DIRECT 行显示命中 IP 且无 pin 的行不继承上一行、`refresh()` 重测不改模式且未启用时是 no-op、选路关闭时刷新接口返回 `routing-disabled` | `refresh_remeasures_an_engaged_pin`、`refresh_never_engages_an_idle_router`、`refresh_is_a_no_op_when_routing_is_off`、`records_carry_the_routed_ip_for_direct_requests`、`ip_refresh_api_reports_when_routing_is_disabled`、`tests/web/dashboard.test.cjs` 的三项 `regression:` 用例 |
 
 原先断言“镜像 404 是权威结果”的单元测试已替换为正确的容灾契约，而非同时保留互相冲突的
 两个测试。

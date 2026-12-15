@@ -137,6 +137,22 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
           </div>
         </div>
       </div>
+      <div class="card" style="margin:10px 0 16px;">
+        <div class="card-head">
+          <span class="card-title">GitHub 直连选路</span>
+          <span id="ip-mode" class="badge direct">未启用</span>
+          <button id="btn-ip-refresh" class="btn secondary" onclick="refreshIpRoute(this)">重测选路</button>
+        </div>
+        <div class="card-desc">直连 GitHub 时在本机候选 IP 里挑延迟最低的一个并短期固定；关闭或直连正常时不参与。日志里 DIRECT 行的后缀就是这个 IP。</div>
+        <table>
+          <thead>
+            <tr><th>域名</th><th>选路 IP</th><th>来源</th><th>建连</th><th>首包</th><th>吞吐</th><th>测量于</th></tr>
+          </thead>
+          <tbody id="ip-rows">
+            <tr><td colspan="7" style="color:var(--muted);text-align:center;">选路未触发（当前走系统 DNS）</td></tr>
+          </tbody>
+        </table>
+      </div>
       <div id="verification-result" class="status-line" style="margin:10px 0 16px;">最近验证：尚未执行</div>
 
       <div class="section-title">
@@ -618,6 +634,71 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         : '';
     }
 
+    // 选路面板：mode 决定"用不用"，pins 决定"用哪个 IP"。
+    // 三种空态必须能区分开，否则用户无法判断是关闭、未触发还是等待结果。
+    function renderIpPanel(status) {
+      const modeEl = document.getElementById('ip-mode');
+      const tbody = document.getElementById('ip-rows');
+      if (!modeEl || !tbody) return;
+      const pins = status && Array.isArray(status.pins) ? status.pins : [];
+      let modeText = '未启用';
+      let modeKind = 'direct';
+      if (status) {
+        const label = IP_MODE_LABELS[status.mode] || status.mode || '';
+        if (status.mode === 'off') {
+          modeText = '已关闭（走系统 DNS）';
+        } else if (!status.engaged) {
+          modeText = `${label}：未触发（走系统 DNS）`;
+        } else if (!pins.length) {
+          modeText = `${label}：等待选路结果`;
+          modeKind = 'ok';
+        } else {
+          modeText = `${label}：已选路 ${pins.length} 个域名`;
+          modeKind = 'ok';
+        }
+      }
+      modeEl.textContent = modeText;
+      modeEl.className = 'badge ' + modeKind;
+
+      tbody.replaceChildren();
+      if (!pins.length) {
+        const cell = tbody.insertRow().insertCell();
+        cell.colSpan = 7;
+        cell.style.color = 'var(--muted)';
+        cell.style.textAlign = 'center';
+        cell.textContent = status && status.engaged
+          ? '已启用，等待第一次直连请求触发选路'
+          : '选路未触发（当前走系统 DNS）';
+        return;
+      }
+      for (const pin of pins) {
+        const row = tbody.insertRow();
+        row.insertCell().textContent = pin.host;
+        const ipCell = row.insertCell();
+        ipCell.textContent = pin.ip;
+        if (pin.stale) ipCell.append(makeBadge('已过期', 'direct'));
+        row.insertCell().textContent = pin.source;
+        row.insertCell().textContent = pin.connect_ms + ' ms';
+        row.insertCell().textContent = pin.first_byte_ms + ' ms';
+        row.insertCell().textContent = pin.throughput_bps ? fmtSpeed(pin.throughput_bps) : '-';
+        row.insertCell().textContent = pin.age_secs + 's 前';
+      }
+    }
+
+    async function refreshIpRoute(btn) {
+      if (btn) { btn.disabled = true; btn.textContent = '重测中...'; }
+      try {
+        const payload = await apiPost('/api/github-ip/refresh', {});
+        const count = (payload.refreshed || []).length;
+        toast(count ? `已重测 ${count} 个域名` : '当前没有已选路的域名，无需重测');
+      } catch (err) {
+        toast('重测失败：' + err.message);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '重测选路'; }
+        await loadStatus(true);
+      }
+    }
+
     function describeReason(reason) {
       return reason ? (REASON_LABELS[reason] || reason) : '';
     }
@@ -690,7 +771,17 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         const target = row.insertCell();
         target.className = 'log-target';
         target.textContent = record.target;
-        row.insertCell().append(makeBadge(record.via, record.accelerated ? 'ok' : 'direct'));
+        const viaCell = row.insertCell();
+        viaCell.append(makeBadge(record.via, record.accelerated ? 'ok' : 'direct'));
+        if (record.ip) {
+          // 直连命中选路 IP 时把地址贴在 badge 后面：
+          // 只有「DIRECT」看不出实际连的是哪个地址，也无法判断选路是否真的生效。
+          const ipSpan = document.createElement('code');
+          ipSpan.style.marginLeft = '6px';
+          ipSpan.style.fontSize = '11px';
+          ipSpan.textContent = record.ip;
+          viaCell.append(ipSpan);
+        }
         row.insertCell().textContent = record.status;
         if (detailed) row.insertCell().textContent = record.note;
       }
@@ -733,6 +824,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
 
 
       renderIpRoute(stateData.github_ip);
+      renderIpPanel(stateData.github_ip);
       const directBadge = document.getElementById('direct-badge');
       const direct = (stateData.direct_capabilities || []).join('、');
       directBadge.textContent = direct ? `直连优先 · ${direct}` : '镜像优先';

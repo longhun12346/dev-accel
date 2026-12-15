@@ -418,3 +418,31 @@ async fn direct_never_retries_a_post() {
         .starts_with("direct forward failed"));
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
+
+/// 选路未启用时，「重测选路」必须明确告知而不是假装刷新成功。
+#[tokio::test]
+async fn ip_refresh_api_reports_when_routing_is_disabled() {
+    if process::isolated(concat!(
+        module_path!(),
+        "::ip_refresh_api_reports_when_routing_is_disabled"
+    )) {
+        return;
+    }
+    let proxy = proxy_fixture(|_| Response::new(body(Bytes::from_static(b"ok"))), None).await;
+    let token = proxy.server.api_token.clone();
+    let response = Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/api/github-ip/refresh",
+            proxy.address.port()
+        ))
+        .header("x-dev-accel-token", token)
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let payload: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(payload["reason"], "routing-disabled");
+    assert_eq!(payload["refreshed"].as_array().unwrap().len(), 0);
+}

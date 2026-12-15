@@ -543,3 +543,45 @@ async fn measure_returns_none_for_an_unreachable_candidate() {
         "不可达候选必须返回 None"
     );
 }
+
+/// 面板「重测选路」：已选路时换一个新 IP，且不改变模式。
+#[tokio::test(start_paused = true)]
+async fn refresh_remeasures_an_engaged_pin() {
+    let probe = FakeProbe::new(
+        vec!["140.82.112.3", "140.82.113.3"],
+        vec![("140.82.112.3", Some(20)), ("140.82.113.3", Some(80))],
+    );
+    let router = IpRouter::with_probe(GithubIpRouting::Auto, probe.clone());
+    router.engage();
+    let first = router.ensure_fresh("github.com").await.unwrap();
+    assert_eq!(first.ip.to_string(), "140.82.112.3");
+    assert_eq!(router.status().await.pins.len(), 1);
+
+    let refreshed = router.refresh("github.com").await.unwrap();
+    assert_eq!(refreshed.ip.to_string(), "140.82.112.3");
+    assert!(router.is_engaged(), "refresh must not change the mode");
+    assert_eq!(
+        router.status().await.pins.len(),
+        1,
+        "refresh replaces the pin instead of accumulating"
+    );
+}
+
+/// 未启用时点重测不能顺手把 auto 打开（那是请求失败的副作用，不是用户意图）。
+#[tokio::test]
+async fn refresh_never_engages_an_idle_router() {
+    let probe = FakeProbe::new(vec!["140.82.112.3"], vec![("140.82.112.3", Some(20))]);
+    let router = IpRouter::with_probe(GithubIpRouting::Auto, probe.clone());
+    assert!(router.refresh("github.com").await.is_none());
+    assert!(!router.is_engaged());
+    assert!(router.status().await.pins.is_empty());
+}
+
+/// off 模式即使被要求重测也不做任何测量。
+#[tokio::test]
+async fn refresh_is_a_no_op_when_routing_is_off() {
+    let probe = FakeProbe::new(vec!["140.82.112.3"], vec![("140.82.112.3", Some(20))]);
+    let router = IpRouter::with_probe(GithubIpRouting::Off, probe.clone());
+    assert!(router.refresh("github.com").await.is_none());
+    assert!(router.status().await.pins.is_empty());
+}
