@@ -505,6 +505,27 @@ fn failure_markers_map_to_stable_kinds() {
     }
     assert_eq!(classify_markers("", false, false, true), "body-err");
     assert_eq!(classify_markers("", false, false, false), "request-err");
+
+    // 建连之后才被 RST：reqwest 不会置 is_connect()，但选路必须照样换点，
+    // 否则 pin 会一直指向坏 IP，同一域名连续 502（本机 10054 实测）。
+    let post_connect_resets = [
+        "client error (SendRequest): connection error: 远程主机强迫关闭了一个现有的连接。 (os error 10054)",
+        "client error (SendRequest): connection error: Connection reset by peer (os error 104)",
+        "error sending request: connection aborted",
+        "error sending request: broken pipe",
+    ];
+    for detail in post_connect_resets {
+        assert_eq!(
+            classify_markers(detail, false, false, false),
+            "tcp-reset",
+            "post-connect reset must engage routing: {detail}"
+        );
+    }
+    // 真正的响应体错误不能被 resets 规则误伤
+    assert_eq!(
+        classify_markers("error decoding response body", false, false, true),
+        "body-err"
+    );
     // 超时：连接阶段与已连接阶段必须区分开
     assert_eq!(classify_markers("", true, true, false), "tcp-timeout");
     assert_eq!(

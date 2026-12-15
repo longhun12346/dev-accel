@@ -30,6 +30,16 @@ async fn proxy_fixture(
     handler: impl Fn(Request<hyper::body::Incoming>) -> Response<TestBody> + Send + Sync + 'static,
     mirror: Option<String>,
 ) -> ProxyFixture {
+    proxy_fixture_dropping(handler, mirror, 0).await
+}
+
+/// 同 `proxy_fixture`，但让前 `drops` 个入站连接在本端直接 RST：
+/// 模拟国内链路对 github.com 的握手/首包干扰，用来验证「换 IP 重试」。
+async fn proxy_fixture_dropping(
+    handler: impl Fn(Request<hyper::body::Incoming>) -> Response<TestBody> + Send + Sync + 'static,
+    mirror: Option<String>,
+    drops: usize,
+) -> ProxyFixture {
     let _ = crate::gateway::tls::crypto_provider().install_default();
     let ca = LocalCaBundle::generate().unwrap();
     let origin_root = ca.root_cert_pem.clone();
@@ -40,12 +50,26 @@ async fn proxy_fixture(
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let origin_address = listener.local_addr().unwrap();
     let handler = Arc::new(handler);
+    let drops_left = Arc::new(AtomicUsize::new(drops));
     let origin = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
                     let (socket, _) = accepted.unwrap();
+                    // SO_LINGER(0)：关闭时直接发 RST，而不是正常 FIN，
+                    // 这样客户端看到的是 ECONNRESET / WSAECONNRESET(10054)。
+                    let pending = drops_left.load(Ordering::SeqCst);
+                    if pending > 0
+                        && drops_left
+                            .compare_exchange(pending, pending - 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        let _ = socket2::SockRef::from(&socket)
+                            .set_linger(Some(Duration::ZERO));
+                        drop(socket);
+                        continue;
+                    }
                     let config = config.clone();
                     let handler = handler.clone();
                     connections.spawn(async move {
@@ -321,4 +345,76 @@ async fn connect_tls_propagates_an_origin_body_failure_instead_of_successful_eof
             assert!(response.status().is_server_error());
         }
     }
+}
+
+/// 直连第一次被 RST、第二次正常：网关必须自己换一次连接，
+/// 而不是把 502 直接甩给浏览器（对应本机实测的 10054 报错）。
+#[tokio::test]
+async fn direct_recovers_from_one_reset_without_surfacing_502() {
+    if process::isolated(concat!(
+        module_path!(),
+        "::direct_recovers_from_one_reset_without_surfacing_502"
+    )) {
+        return;
+    }
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let proxy = proxy_fixture_dropping(
+        move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Response::new(body(Bytes::from_static(b"page")))
+        },
+        None,
+        1,
+    )
+    .await;
+    let response = proxy
+        .client
+        .get("https://raw.githubusercontent.com/o/r")
+        // 带凭证强制走直连分支，正是浏览器打开普通页面时的路径。
+        .header("authorization", "Bearer dummy")
+        .send()
+        .await
+        .expect("the retry must produce a real response");
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "page");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "origin must serve exactly one request (the dropped connection never reached the handler)"
+    );
+}
+
+/// 非幂等请求不能重放：POST 遇到 RST 必须原样返回 502，不能重试。
+#[tokio::test]
+async fn direct_never_retries_a_post() {
+    if process::isolated(concat!(module_path!(), "::direct_never_retries_a_post")) {
+        return;
+    }
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let proxy = proxy_fixture_dropping(
+        move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Response::new(body(Bytes::from_static(b"page")))
+        },
+        None,
+        1,
+    )
+    .await;
+    let response = proxy
+        .client
+        .post("https://raw.githubusercontent.com/o/r")
+        .header("authorization", "Bearer dummy")
+        .body("payload")
+        .send()
+        .await
+        .expect("gateway answers with its own 502 instead of dying");
+    assert_eq!(response.status(), 502);
+    assert!(response
+        .text()
+        .await
+        .unwrap()
+        .starts_with("direct forward failed"));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
 }

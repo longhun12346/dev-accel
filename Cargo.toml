@@ -43,6 +43,8 @@ subtle = "2"
 
 [dev-dependencies]
 x509-parser = { version = "0.18", features = ["verify"] }
+# 只有测试要 SO_LINGER(0)：让夹具发出的关闭是 RST 而不是 FIN。
+socket2 = "0.6"
 # 仅用于让选路的 deadline 单测跑在虚拟时钟上，不引入真实等待
 tokio = { version = "1", features = ["test-util"] }
 hyper = { version = "1", features = ["client"] }
