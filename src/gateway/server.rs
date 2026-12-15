@@ -20,7 +20,6 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use rand::Rng;
 #[cfg(test)]
 use reqwest::Client;
 use std::net::SocketAddr;
@@ -107,6 +106,15 @@ pub struct GatewayServer {
     public_git_repositories: std::collections::HashSet<String>,
 }
 
+/// 生成控制面 token：16 字节随机数的十六进制串（32 字符）。
+///
+/// 抽成独立函数是为了能在单测里直接验证长度与随机性，而不必构造整个
+/// `GatewayServer`（构造要占端口、建目录）。
+fn generate_api_token() -> String {
+    let token_bytes: [u8; 16] = rand::random();
+    token_bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 impl GatewayServer {
     pub fn new(scheduler: Arc<Scheduler>, listen_port: u16) -> anyhow::Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -123,8 +131,7 @@ impl GatewayServer {
         let ca = LocalCaBundle::load_or_generate(&ca_dir)?;
         let tls_cache = Arc::new(TlsCertCache::new(ca));
 
-        let token_bytes: [u8; 16] = rand::thread_rng().gen();
-        let api_token: String = token_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let api_token = generate_api_token();
 
         Ok(Self {
             scheduler,
