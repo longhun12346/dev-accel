@@ -289,9 +289,11 @@ impl IpRouter {
     }
 
     /// 请求层遇到 `tcp-*` / `tls-*` 失败时调用：丢掉当前 pin 并进入选路。
-    ///
-    /// 这里必须真的删掉 pin：`try_write` 失败时悄悄跳过，会让一个坏 IP 继续
-    /// 服务到 TTL 到期（最长 10 分钟），正是这条链路要修的问题。
+    pub(crate) async fn invalidate(&self, host: &str) {
+        self.engage();
+        self.pins.write().await.remove(host);
+    }
+
     /// 面板「重测选路」用：丢掉当前 pin，按当前模式重新测一次。
     ///
     /// 与 `invalidate` 的区别是**不改模式**：`invalidate` 会把 `auto` 置成
@@ -303,11 +305,6 @@ impl IpRouter {
         }
         self.pins.write().await.remove(host);
         self.ensure_fresh(host).await
-    }
-
-    pub(crate) async fn invalidate(&self, host: &str) {
-        self.engage();
-        self.pins.write().await.remove(host);
     }
 
     pub(crate) async fn status(&self) -> RouterStatus {
