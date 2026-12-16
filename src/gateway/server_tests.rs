@@ -413,3 +413,230 @@ fn api_token_is_32_hex_chars_and_random_per_call() {
     assert!(token.bytes().any(|b| b != b'0'), "token 不应是全零");
     assert_ne!(token, generate_api_token(), "两次生成不应相同");
 }
+
+/// F1：直连优先判定为「够快」时，流量记录的 DIRECT 行也必须带上选路命中的 IP。
+#[tokio::test]
+async fn direct_fast_enough_record_carries_routed_ip() {
+    use crate::core::{
+        github_ip::{IpRouter, IpSource, Pin, RouteProbe},
+        model::{MirrorNode, ProbeOutcome},
+        probe::Prober,
+    };
+    use crate::env::config::GithubIpRouting;
+    use std::net::IpAddr;
+
+    struct StaticProbe(IpAddr);
+    impl RouteProbe for StaticProbe {
+        fn candidates<'a>(
+            &'a self,
+            _host: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<(IpAddr, IpSource)>> + Send + 'a>>
+        {
+            let ip = self.0;
+            Box::pin(async move { vec![(ip, IpSource::Seed)] })
+        }
+        fn measure<'a>(
+            &'a self,
+            _host: &'a str,
+            ip: IpAddr,
+            source: IpSource,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Pin>> + Send + 'a>> {
+            Box::pin(async move {
+                Some(Pin {
+                    ip,
+                    source,
+                    connect_ms: 20,
+                    first_byte_ms: 60,
+                    throughput_bps: Some(4 * 1024 * 1024),
+                    measured_at: std::time::Instant::now(),
+                })
+            })
+        }
+    }
+
+    let _ = crate::gateway::tls::crypto_provider().install_default();
+    let ca = LocalCaBundle::generate().unwrap();
+    let root_pem = ca.root_cert_pem.clone();
+    let config = TlsCertCache::new(ca)
+        .get_or_issue("raw.githubusercontent.com")
+        .await
+        .unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let origin_addr = listener.local_addr().unwrap();
+    let origin = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let config = config.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = TlsAcceptor::from(config).accept(socket).await else {
+                    return;
+                };
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(tls),
+                        service_fn(|_: Request<hyper::body::Incoming>| async {
+                            Ok::<_, std::convert::Infallible>(Response::new(full_body(
+                                Bytes::from_static(b"ok"),
+                            )))
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let router = IpRouter::with_probe(
+        GithubIpRouting::Always,
+        Arc::new(StaticProbe("140.82.112.3".parse().unwrap())),
+    );
+    assert!(
+        router
+            .ensure_fresh("raw.githubusercontent.com")
+            .await
+            .is_some(),
+        "pin must be measured before the request"
+    );
+    let cap = Capability::GithubRaw;
+    let scheduler = Arc::new(Scheduler::new(
+        vec![MirrorNode::new(
+            "mirror",
+            "http://127.0.0.1:9/",
+            "test",
+            [cap],
+        )],
+        Prober::new_with_router(Duration::from_secs(1), Some(router)).unwrap(),
+    ));
+    scheduler
+        .record_direct_probes([ProbeOutcome {
+            node_id: "DIRECT".into(),
+            capability: cap,
+            ok: true,
+            latency_ms: 10,
+            throughput_bps: Some(1024 * 1024),
+            status_code: Some(200),
+            reason: None,
+            detail: None,
+        }])
+        .await;
+
+    let source = Client::builder()
+        .no_proxy()
+        .add_root_certificate(reqwest::Certificate::from_pem(root_pem.as_bytes()).unwrap())
+        .resolve("raw.githubusercontent.com", origin_addr)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let mut gateway = GatewayServer::new(scheduler.clone(), 0).unwrap();
+    gateway.http_client = crate::core::network::ForwardingClient::for_tests(source);
+    let response = gateway
+        .route_and_forward_github(
+            &Method::GET,
+            "raw.githubusercontent.com",
+            "/file",
+            "https://raw.githubusercontent.com/file",
+            &hyper::HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let all = gateway.traffic.recent(10).await;
+    origin.abort();
+    assert_eq!(all[0].note, "direct-fast-enough");
+    assert_eq!(
+        all[0].ip.as_deref(),
+        Some("140.82.112.3"),
+        "direct-preferred DIRECT rows must show the routed IP"
+    );
+}
+
+/// F2：直连优先路径换 IP 重试后仍然失败时，报错要带「已换 IP 重试」，
+/// 并采用重试那一次的原因与次数。
+#[tokio::test]
+async fn direct_retry_exhausted_failure_reports_second_attempt() {
+    use crate::core::{
+        github_ip::IpRouter,
+        model::{MirrorNode, ProbeOutcome},
+        probe::Prober,
+    };
+    use crate::env::config::GithubIpRouting;
+
+    // 让直连指向一个已关闭的本地端口：connect-err 属于选路可重试类别。
+    let closed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let dead = format!("http://{}/file", closed.local_addr().unwrap());
+    drop(closed);
+
+    // 镜像一律 503：try_forward 把 5xx 当失败，保证走到 direct-and-mirrors-failed。
+    let mirror_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mirror_base = format!("http://{}/", mirror_listener.local_addr().unwrap());
+    let mirror = tokio::spawn(async move {
+        while let Ok((stream, _)) = mirror_listener.accept().await {
+            tokio::spawn(async move {
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(|_: Request<hyper::body::Incoming>| async {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .body(full_body(Bytes::new()))
+                                    .unwrap(),
+                            )
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let cap = Capability::GithubRaw;
+    let scheduler = Arc::new(Scheduler::new(
+        vec![MirrorNode::new("mirror", mirror_base, "test", [cap])],
+        Prober::new_with_router(
+            Duration::from_secs(1),
+            Some(IpRouter::new(GithubIpRouting::Always)),
+        )
+        .unwrap(),
+    ));
+    let healthy = ProbeOutcome {
+        node_id: "mirror".into(),
+        capability: cap,
+        ok: true,
+        latency_ms: 10,
+        throughput_bps: None,
+        status_code: Some(200),
+        reason: None,
+        detail: None,
+    };
+    scheduler.apply_probe_outcome(&healthy).await;
+    scheduler
+        .record_direct_probes([ProbeOutcome {
+            node_id: "DIRECT".into(),
+            ..healthy
+        }])
+        .await;
+
+    let mut gateway = GatewayServer::new(scheduler.clone(), 0).unwrap();
+    gateway.http_client = crate::core::network::ForwardingClient::for_tests(
+        Client::builder().no_proxy().build().unwrap(),
+    );
+    let response = gateway
+        .route_and_forward_github(
+            &Method::GET,
+            "raw.githubusercontent.com",
+            "/file",
+            &dead,
+            &hyper::HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes())
+        .to_string();
+    assert!(
+        text.starts_with("direct forward failed（已换 IP 重试）"),
+        "a failed reroute must say it retried, got: {text}"
+    );
+    let all = gateway.traffic.recent(10).await;
+    mirror.abort();
+    assert_eq!(all[0].note, "direct-and-mirrors-failed");
+    assert_eq!(all[0].status, 502);
+}

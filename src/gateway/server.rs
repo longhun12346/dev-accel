@@ -548,8 +548,17 @@ impl GatewayServer {
                 })
             });
         if !valid {
+            let ip = self.routed_ip(target).await;
             self.traffic
-                .push("GET", target, &via, false, 502, "verification-body-invalid")
+                .push_with_ip(
+                    "GET",
+                    target,
+                    &via,
+                    false,
+                    502,
+                    "verification-body-invalid",
+                    ip,
+                )
                 .await;
             return json_response(
                 StatusCode::BAD_GATEWAY,
@@ -754,34 +763,40 @@ impl GatewayServer {
             }
             RouteDecision::Accelerate(cap) => {
                 // 直连优先策略：当本机直连 GitHub 达标时自动放行直连，避免不必要的中转
-                let mut direct_failure = None;
+                let mut direct_failure: Option<(String, usize)> = None;
                 if self.scheduler.should_prefer_direct_github(cap).await {
                     match self
                         .try_forward(method, target_url, headers, body_bytes.clone())
                         .await
                     {
                         Ok(resp) => {
+                            let ip = self.routed_ip(target_url).await;
                             self.traffic
-                                .push(
+                                .push_with_ip(
                                     method.as_str(),
                                     target_url,
                                     "DIRECT",
                                     false,
                                     resp.status().as_u16(),
                                     "direct-fast-enough",
+                                    ip,
                                 )
                                 .await;
                             return Self::routed(resp, "DIRECT");
                         }
-                        Err((_, reason)) => {
+                        Err((_, first_reason)) => {
+                            let mut attempts = 1usize;
+                            let mut reason = first_reason;
                             // 解析/连接/TLS 类失败通常是"这个 IP 不行"：先换 IP 重试，
                             // 真的还不行才把这个能力判成"直连不可用"。顺序不能反——
                             // 先判不可用再重试成功，会让该能力白走 20 分钟镜像。
+                            // 重试也失败时报错要写第二次的原因与次数，别再展示旧 IP 的报错。
                             if let Some(router) = self.scheduler.ip_router() {
                                 if crate::core::github_ip::is_routing_failure(&reason) {
                                     router.invalidate(host).await;
                                     tokio::time::sleep(Duration::from_millis(50)).await;
-                                    if let Ok(resp) = self
+                                    attempts = 2;
+                                    match self
                                         .try_forward(
                                             method,
                                             target_url,
@@ -790,22 +805,27 @@ impl GatewayServer {
                                         )
                                         .await
                                     {
-                                        self.traffic
-                                            .push(
-                                                method.as_str(),
-                                                target_url,
-                                                "DIRECT",
-                                                false,
-                                                resp.status().as_u16(),
-                                                "direct-rerouted",
-                                            )
-                                            .await;
-                                        return Self::routed(resp, "DIRECT");
+                                        Ok(resp) => {
+                                            let ip = self.routed_ip(target_url).await;
+                                            self.traffic
+                                                .push_with_ip(
+                                                    method.as_str(),
+                                                    target_url,
+                                                    "DIRECT",
+                                                    false,
+                                                    resp.status().as_u16(),
+                                                    "direct-rerouted",
+                                                    ip,
+                                                )
+                                                .await;
+                                            return Self::routed(resp, "DIRECT");
+                                        }
+                                        Err((_, retry_reason)) => reason = retry_reason,
                                     }
                                 }
                             }
                             self.scheduler.mark_direct_unavailable(cap).await;
-                            direct_failure = Some(reason);
+                            direct_failure = Some((reason, attempts));
                         }
                     }
                 }
@@ -859,7 +879,7 @@ impl GatewayServer {
                         }
                     }
                 }
-                if let Some(reason) = direct_failure {
+                if let Some((reason, attempts)) = direct_failure {
                     let ip = self.routed_ip(target_url).await;
                     self.traffic
                         .push_with_ip(
@@ -872,7 +892,7 @@ impl GatewayServer {
                             ip,
                         )
                         .await;
-                    return Self::direct_error(reason, 1);
+                    return Self::direct_error(reason, attempts);
                 }
                 warn!(target = %crate::gateway::traffic::redact_target(target_url), "all mirrors failed, falling back to direct");
                 let resp = self
