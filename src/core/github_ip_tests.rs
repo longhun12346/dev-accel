@@ -276,10 +276,10 @@ impl RouteProbe for FakeProbe {
             .find(|(candidate, _)| *candidate == ip)
             .and_then(|(_, bps)| *bps);
         Box::pin(async move {
-            // 失败候选永久挂起：只有截止时间能让它退出
-            if first_byte.is_none() {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-            }
+            // 真实测量无论如何都要时间：成功候选要等首包，失败候选挂住
+            // 直到截止时间把它砍掉（真机是 2s 连接超时）。
+            let latency = first_byte.map_or(Duration::from_secs(30), Duration::from_millis);
+            tokio::time::sleep(latency).await;
             first_byte.map(|first_byte_ms| Pin {
                 ip,
                 source,
@@ -310,6 +310,48 @@ async fn deadline_keeps_candidates_that_finished_in_time() {
         .expect("fast candidates must not be discarded when one hangs");
     assert_eq!(pin.ip.to_string(), "140.82.112.3");
     assert_eq!(pin.first_byte_ms, 50);
+}
+
+/// 真机 2026-12-17：`github.com` 的 6 个 IPv4 种子全被墙（各自挂满 2s），
+/// 系统 DNS 返回的 IPv6 地址排在它们后面。测量并发只有 4 且总预算 2.5s，
+/// 前 4 个死种子占满窗口，排最后的可用地址根本轮不到 → 面板永远没有
+/// github.com 的 pin，请求只能回落系统 DNS 并 502。
+#[tokio::test(start_paused = true)]
+async fn dead_candidates_in_front_must_not_starve_a_working_one() {
+    let probe = FakeProbe::new(
+        vec![
+            "20.205.243.166",
+            "20.27.177.113",
+            "140.82.112.3",
+            "140.82.113.3",
+            "140.82.114.3",
+            "140.82.116.3",
+            "2606:50c0:8003::154",
+        ],
+        vec![
+            ("20.205.243.166", None),
+            ("20.27.177.113", None),
+            ("140.82.112.3", None),
+            ("140.82.113.3", None),
+            ("140.82.114.3", None),
+            ("140.82.116.3", None),
+            // 排在最后的 IPv6 才是通的（真机上 210ms 首包）
+            ("2606:50c0:8003::154", Some(210)),
+        ],
+    );
+    let router = IpRouter::with_probe(GithubIpRouting::Always, probe.clone());
+    let pin = router
+        .ensure_fresh("github.com")
+        .await
+        .expect("a working candidate behind dead ones must still be measured");
+    assert_eq!(pin.ip.to_string(), "2606:50c0:8003::154");
+    assert_eq!(
+        probe
+            .measure_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        7,
+        "every candidate must be given a slot in the same round"
+    );
 }
 
 #[tokio::test(start_paused = true)]

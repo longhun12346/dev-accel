@@ -44,7 +44,14 @@ pub(crate) const MEASURE_BODY_LIMIT: usize = 32 * 1024;
 const MIN_THROUGHPUT_BPS: u64 = 256 * 1024;
 /// 超过这个字节数才算出了可信的吞吐，否则留空不猜
 pub(crate) const MIN_THROUGHPUT_SAMPLE: usize = 16 * 1024;
-const MEASURE_CONCURRENCY: usize = 4;
+/// 一轮实测必须让所有候选同时开跑。
+///
+/// 之前是 4：真机上 `github.com` 的 6 个 IPv4 种子全被墙、各自挂满 2s 连接超时，
+/// 而可用的 IPv6（系统 DNS 返回）排在 IPv4 后面、总预算只有 2.5s，等前四个
+/// 死种子让出槽位时预算已经烧完——面板永远没有 `github.com` 的 pin，请求只能
+/// 回落系统 DNS 并 502。候选总数受 DNS 响应规模限制，通常不超过十几个；这里
+/// 留 24 的上限只为防异常响应，正常情况一次全发。
+const MEASURE_CONCURRENCY: usize = 24;
 /// 预热白名单域名时的并发上限：5 个域名串行会让最后一个等足 20 秒，
 /// 全并发又会在启动瞬间堆出二十多条探测连接。
 const PREWARM_CONCURRENCY: usize = 3;
@@ -140,6 +147,8 @@ pub(crate) struct RouterStatus {
     pub mode: &'static str,
     pub engaged: bool,
     pub pins: Vec<PinView>,
+    /// 白名单里已启用却没选出地址的域名：面板据此把「没测」与「测了没成」分开
+    pub unrouted: Vec<&'static str>,
 }
 
 /// 单个域名的选路快照，字段平铺成 JSON 友好的形状
@@ -366,6 +375,15 @@ impl IpRouter {
             })
             .collect();
         views.sort_by(|a, b| a.host.cmp(&b.host));
+        let unrouted = if self.mode == GithubIpRouting::Off {
+            Vec::new()
+        } else {
+            crate::gateway::github::GITHUB_WHITELIST_HOSTS
+                .iter()
+                .copied()
+                .filter(|host| !pins.contains_key(*host))
+                .collect()
+        };
         RouterStatus {
             mode: match self.mode {
                 GithubIpRouting::Auto => "auto",
@@ -374,6 +392,7 @@ impl IpRouter {
             },
             engaged: self.is_engaged(),
             pins: views,
+            unrouted,
         }
     }
 
