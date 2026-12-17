@@ -207,6 +207,9 @@ async fn run_serve(port: u16, no_tray: bool, silent: bool) -> Result<()> {
     let ip_router = dev_accel::core::github_ip::IpRouter::new(
         UserConfig::load_or_default(&default_config_path()).github_ip_routing,
     );
+    // 启动就先量一轮：面板一打开就能看到可用 IP，第一个请求不必现场等选路。
+    // `off` 模式由 `prewarm` 内部直接跳过，不会产生任何探测流量。
+    ip_router.prewarm();
     let prober = Prober::new_with_router(Duration::from_secs(8), Some(ip_router))?;
     let nodes = load_merged_nodes(default_nodes());
     let scheduler = Arc::new(Scheduler::new(nodes, prober));

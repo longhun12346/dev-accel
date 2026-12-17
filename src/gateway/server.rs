@@ -401,30 +401,46 @@ impl GatewayServer {
                 return self.handle_verify_api().await;
             }
             "/api/github-ip/refresh" => {
-                // 面板「重测选路」：只重测当前已经 pin 的域名，
-                // 未启用的模式不会因为点一下按钮就被打开。
+                // 面板「重测选路」：重测当前已 pin 的域名；一个都没有时按白名单
+                // 全量测一轮——「已启用却没有任何选路结果」正是最需要它的场景。
                 let Some(router) = self.scheduler.ip_router() else {
                     return json_response(
                         StatusCode::OK,
                         serde_json::json!({"refreshed": [], "reason": "routing-disabled"}),
                     );
                 };
-                let hosts: Vec<String> = self
-                    .scheduler
-                    .ip_status()
+                let status = self.scheduler.ip_status().await;
+                let Some(hosts) = Self::refresh_targets(
+                    status
+                        .as_ref()
+                        .map(|s| s.pins.as_slice())
+                        .unwrap_or_default(),
+                    status.as_ref().is_some_and(|s| s.engaged),
+                ) else {
+                    // 直连正常、选路没触发：不因为点一下按钮就打开它。
+                    return json_response(
+                        StatusCode::OK,
+                        serde_json::json!({"refreshed": [], "reason": "routing-idle"}),
+                    );
+                };
+                // 并发测：串行 5 个域名会顶到 20 秒，浏览器那边早就超时了。
+                let refreshed: Vec<_> =
+                    futures_util::future::join_all(hosts.into_iter().map(|host| {
+                        let router = Arc::clone(&router);
+                        async move {
+                            router.refresh(&host).await.map(|pin| {
+                                serde_json::json!({
+                                    "host": host,
+                                    "ip": pin.ip.to_string(),
+                                    "first_byte_ms": pin.first_byte_ms,
+                                })
+                            })
+                        }
+                    }))
                     .await
-                    .map(|status| status.pins.into_iter().map(|pin| pin.host).collect())
-                    .unwrap_or_default();
-                let mut refreshed = Vec::new();
-                for host in hosts {
-                    if let Some(pin) = router.refresh(&host).await {
-                        refreshed.push(serde_json::json!({
-                            "host": host,
-                            "ip": pin.ip.to_string(),
-                            "first_byte_ms": pin.first_byte_ms,
-                        }));
-                    }
-                }
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 return json_response(StatusCode::OK, serde_json::json!({"refreshed": refreshed}));
             }
             "/api/ca/install" => self.env_mgr.install_ca().await,
@@ -571,6 +587,23 @@ impl GatewayServer {
                 "ok":true, "verification":{"via":via,"status":status.as_u16()}
             }),
         )
+    }
+
+    /// 「重测选路」要测哪些域名：已有 pin 就重测这些；一个都没有时，
+    /// 已启用说明上次全没选出来，按白名单全量再来一轮；未启用则返回 `None`。
+    fn refresh_targets(
+        pins: &[crate::core::github_ip::PinView],
+        engaged: bool,
+    ) -> Option<Vec<String>> {
+        if !pins.is_empty() {
+            return Some(pins.iter().map(|pin| pin.host.clone()).collect());
+        }
+        engaged.then(|| {
+            crate::gateway::github::GITHUB_WHITELIST_HOSTS
+                .iter()
+                .map(|host| host.to_string())
+                .collect()
+        })
     }
 
     fn routed(mut response: Response<GatewayBody>, via: &str) -> Response<GatewayBody> {
@@ -763,7 +796,7 @@ impl GatewayServer {
             }
             RouteDecision::Accelerate(cap) => {
                 // 直连优先策略：当本机直连 GitHub 达标时自动放行直连，避免不必要的中转
-                let mut direct_failure: Option<(String, usize)> = None;
+                let mut direct_failure: Option<(String, RetryOutcome)> = None;
                 if self.scheduler.should_prefer_direct_github(cap).await {
                     match self
                         .try_forward(method, target_url, headers, body_bytes.clone())
@@ -784,48 +817,43 @@ impl GatewayServer {
                                 .await;
                             return Self::routed(resp, "DIRECT");
                         }
-                        Err((_, first_reason)) => {
-                            let mut attempts = 1usize;
-                            let mut reason = first_reason;
+                        Err((_, reason)) => {
                             // 解析/连接/TLS 类失败通常是"这个 IP 不行"：先换 IP 重试，
                             // 真的还不行才把这个能力判成"直连不可用"。顺序不能反——
                             // 先判不可用再重试成功，会让该能力白走 20 分钟镜像。
-                            // 重试也失败时报错要写第二次的原因与次数，别再展示旧 IP 的报错。
-                            if let Some(router) = self.scheduler.ip_router() {
-                                if crate::core::github_ip::is_routing_failure(&reason) {
-                                    router.invalidate(host).await;
-                                    tokio::time::sleep(Duration::from_millis(50)).await;
-                                    attempts = 2;
-                                    match self
-                                        .try_forward(
-                                            method,
-                                            target_url,
-                                            headers,
-                                            body_bytes.clone(),
-                                        )
-                                        .await
-                                    {
-                                        Ok(resp) => {
-                                            let ip = self.routed_ip(target_url).await;
-                                            self.traffic
-                                                .push_with_ip(
-                                                    method.as_str(),
-                                                    target_url,
-                                                    "DIRECT",
-                                                    false,
-                                                    resp.status().as_u16(),
-                                                    "direct-rerouted",
-                                                    ip,
-                                                )
-                                                .await;
-                                            return Self::routed(resp, "DIRECT");
-                                        }
-                                        Err((_, retry_reason)) => reason = retry_reason,
+                            // 重试也失败时报错要写第二次的原因，别再展示旧 IP 的报错。
+                            if crate::core::github_ip::is_routing_failure(&reason) {
+                                let verdict = self.attempt_reroute(target_url, &reason).await;
+                                tokio::time::sleep(DIRECT_RETRY_BACKOFF).await;
+                                match self
+                                    .try_forward(method, target_url, headers, body_bytes.clone())
+                                    .await
+                                {
+                                    Ok(resp) => {
+                                        let ip = self.routed_ip(target_url).await;
+                                        self.traffic
+                                            .push_with_ip(
+                                                method.as_str(),
+                                                target_url,
+                                                "DIRECT",
+                                                false,
+                                                resp.status().as_u16(),
+                                                "direct-rerouted",
+                                                ip,
+                                            )
+                                            .await;
+                                        return Self::routed(resp, "DIRECT");
+                                    }
+                                    Err((_, retry_reason)) => {
+                                        self.scheduler.mark_direct_unavailable(cap).await;
+                                        direct_failure =
+                                            Some((retry_reason, Self::retry_outcome(verdict)));
                                     }
                                 }
+                            } else {
+                                self.scheduler.mark_direct_unavailable(cap).await;
+                                direct_failure = Some((reason, RetryOutcome::NotRetried));
                             }
-                            self.scheduler.mark_direct_unavailable(cap).await;
-                            direct_failure = Some((reason, attempts));
                         }
                     }
                 }
@@ -879,7 +907,7 @@ impl GatewayServer {
                         }
                     }
                 }
-                if let Some((reason, attempts)) = direct_failure {
+                if let Some((reason, outcome)) = direct_failure {
                     let ip = self.routed_ip(target_url).await;
                     self.traffic
                         .push_with_ip(
@@ -892,7 +920,7 @@ impl GatewayServer {
                             ip,
                         )
                         .await;
-                    return Self::direct_error(reason, attempts);
+                    return Self::direct_error(reason, outcome);
                 }
                 warn!(target = %crate::gateway::traffic::redact_target(target_url), "all mirrors failed, falling back to direct");
                 let resp = self
@@ -1084,6 +1112,7 @@ impl GatewayServer {
             1
         };
         let mut attempts = 0;
+        let mut outcome = RetryOutcome::NotRetried;
         loop {
             attempts += 1;
             match self
@@ -1093,13 +1122,16 @@ impl GatewayServer {
                 Ok(resp) => return Self::routed(resp, "DIRECT"),
                 Err((_, reason)) => {
                     if attempts >= max_attempts || !Self::retryable_transport(&reason) {
-                        return Self::direct_error(reason, attempts);
+                        return Self::direct_error(reason, outcome);
                     }
                     let Some(bytes) = &replay else {
-                        return Self::direct_error(reason, attempts);
+                        return Self::direct_error(reason, outcome);
                     };
-                    // 必须 await 失效：只 spawn 会和重试赛跑，重试很可能又拿到同一个坏 pin。
-                    self.invalidate_routing(url, &reason).await;
+                    // 换点尽力而为：等它选完再重试，避免又落在同一个坏地址上。
+                    outcome = match self.attempt_reroute(url, &reason).await {
+                        Some(Reroute::Switched) => RetryOutcome::Switched,
+                        _ => RetryOutcome::NoSwitch,
+                    };
                     tokio::time::sleep(DIRECT_RETRY_BACKOFF).await;
                     request_body = reqwest::Body::from(bytes.clone());
                 }
@@ -1111,7 +1143,8 @@ impl GatewayServer {
         matches!(*method, Method::GET | Method::HEAD)
     }
 
-    /// `reason` 形如 `tcp-reset: ...`，只看短码判断是否值得换 IP 重试。
+    /// `reason` 形如 `tcp-reset: ...`，只看短码判断是否值得再打一次。
+    /// 比 `is_routing_failure` 更保守：`connect-err` 不在此列（端口整体不可达）。
     fn retryable_transport(reason: &str) -> bool {
         matches!(
             reason.split(':').next().unwrap_or_default().trim(),
@@ -1136,33 +1169,59 @@ impl GatewayServer {
             .map(|pin| pin.ip)
     }
 
-    /// 同步等待选路丢弃该域名的 pin，供重试路径使用。
-    async fn invalidate_routing(&self, url: &str, reason: &str) {
-        if !Self::retryable_transport(reason) {
-            return;
+    /// 尽力把选路换到另一个 IP，返回「换没换成」。
+    ///
+    /// 只丢 pin 不重测是不够的：重试会立刻发出去，要么撞上同一个坏地址，
+    /// 要么让 `RouteDns` 在 5s 连接超时里现场采集候选。这里等它选完再让调用方重试。
+    /// 返回 `None` 只表示「换不了」（没有选路器 / off 模式 / 非白名单 / 已不是 443），
+    /// 不代表不能重试——偶发 RST 往往重连一次就好。
+    async fn attempt_reroute(&self, url: &str, reason: &str) -> Option<Reroute> {
+        let router = self.scheduler.ip_router()?;
+        if router.mode() == crate::env::config::GithubIpRouting::Off
+            || !crate::core::github_ip::is_routing_failure(reason)
+        {
+            return None;
         }
-        let Some(router) = self.scheduler.ip_router() else {
-            return;
-        };
-        let Ok(parsed) = reqwest::Url::parse(url) else {
-            return;
-        };
+        let parsed = reqwest::Url::parse(url).ok()?;
         if parsed.port_or_known_default() != Some(443) {
-            return;
+            return None;
         }
-        let Some(host) = parsed.host_str() else {
-            return;
-        };
-        if crate::gateway::github::GITHUB_WHITELIST_HOSTS.contains(&host) {
-            router.invalidate(host).await;
+        let host = parsed.host_str()?.to_string();
+        if !crate::gateway::github::GITHUB_WHITELIST_HOSTS.contains(&host.as_str()) {
+            return None;
+        }
+        let before = self.routed_ip(url).await;
+        router.invalidate(&host).await;
+        let measured = tokio::time::timeout(REMEASURE_BUDGET, router.ensure_fresh(&host))
+            .await
+            .ok()
+            .flatten();
+        let after = measured.map(|pin| pin.ip.to_string());
+        Some(Self::reroute_verdict(before.as_deref(), after.as_deref()))
+    }
+
+    /// 换点是否真的换了：原来源系统 DNS（无 pin）而现在有固定 IP，同样算换成功——
+    /// 用户看到的地址确实变了。
+    fn reroute_verdict(before: Option<&str>, after: Option<&str>) -> Reroute {
+        match after {
+            Some(after) if before != Some(after) => Reroute::Switched,
+            _ => Reroute::SameIp,
         }
     }
 
-    fn direct_error(reason: String, attempts: usize) -> Response<GatewayBody> {
-        let retried = if attempts > 1 {
-            "（已换 IP 重试）"
-        } else {
-            ""
+    /// 换点结果折成报错文案用的三态：换不了与换了但没换成，都要说清楚。
+    fn retry_outcome(verdict: Option<Reroute>) -> RetryOutcome {
+        match verdict {
+            Some(Reroute::Switched) => RetryOutcome::Switched,
+            Some(Reroute::SameIp) | None => RetryOutcome::NoSwitch,
+        }
+    }
+
+    fn direct_error(reason: String, outcome: RetryOutcome) -> Response<GatewayBody> {
+        let retried = match outcome {
+            RetryOutcome::Switched => "（已换 IP 重试）",
+            RetryOutcome::NoSwitch => "（已重试，未能换到其他 IP）",
+            RetryOutcome::NotRetried => "",
         };
         Response::builder()
             .status(StatusCode::BAD_GATEWAY)
@@ -1200,6 +1259,32 @@ impl DirectBody {
 /// 直连第一次被重置后，换 IP 重试前的短暂等待，
 /// 给路由表的失效写入与 DNS 重新解析留出时间，同时不让用户等太久。
 const DIRECT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// 重试前等选路重新测完的预算。候选采集 1.5s + 单轮实测 2.5s，再留 0.5s 余量：
+/// 等不到就按「没换到新 IP」如实报错，而不是假装换过再撞一次 5s 连接超时。
+const REMEASURE_BUDGET: std::time::Duration = std::time::Duration::from_millis(4500);
+
+/// 一次直连请求实际尝试过的重试情况，直接决定报错文案。
+///
+/// 不区分的话，「已换 IP 重试」会在根本没换到地址时照常出现，反而误导排查。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryOutcome {
+    /// 没有重试：非幂等请求，或这类错误不值得再试
+    NotRetried,
+    /// 重试过，但没能换到另一个 IP
+    NoSwitch,
+    /// 重试过，且确实换了 IP
+    Switched,
+}
+
+/// 换点的结果，只关心「有没有真的换到别的地址」
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reroute {
+    /// 换到了与上次不同的地址（含「原来走系统 DNS，现在有了固定 IP」）
+    Switched,
+    /// 重测后仍是最优的那个地址
+    SameIp,
+}
 
 fn json_response(status: StatusCode, val: serde_json::Value) -> Response<GatewayBody> {
     Response::builder()

@@ -414,45 +414,55 @@ fn api_token_is_32_hex_chars_and_random_per_call() {
     assert_ne!(token, generate_api_token(), "两次生成不应相同");
 }
 
+/// 返回固定候选与固定实测结果的选路探针：选路测试不碰真实网络。
+struct StaticProbe(std::net::IpAddr);
+
+impl crate::core::github_ip::RouteProbe for StaticProbe {
+    fn candidates<'a>(
+        &'a self,
+        _host: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Vec<(std::net::IpAddr, crate::core::github_ip::IpSource)>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let ip = self.0;
+        Box::pin(async move { vec![(ip, crate::core::github_ip::IpSource::Seed)] })
+    }
+
+    fn measure<'a>(
+        &'a self,
+        _host: &'a str,
+        ip: std::net::IpAddr,
+        source: crate::core::github_ip::IpSource,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<crate::core::github_ip::Pin>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            Some(crate::core::github_ip::Pin {
+                ip,
+                source,
+                connect_ms: 20,
+                first_byte_ms: 60,
+                throughput_bps: Some(4 * 1024 * 1024),
+                measured_at: std::time::Instant::now(),
+            })
+        })
+    }
+}
+
 /// F1：直连优先判定为「够快」时，流量记录的 DIRECT 行也必须带上选路命中的 IP。
 #[tokio::test]
 async fn direct_fast_enough_record_carries_routed_ip() {
     use crate::core::{
-        github_ip::{IpRouter, IpSource, Pin, RouteProbe},
+        github_ip::IpRouter,
         model::{MirrorNode, ProbeOutcome},
         probe::Prober,
     };
     use crate::env::config::GithubIpRouting;
-    use std::net::IpAddr;
-
-    struct StaticProbe(IpAddr);
-    impl RouteProbe for StaticProbe {
-        fn candidates<'a>(
-            &'a self,
-            _host: &'a str,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<(IpAddr, IpSource)>> + Send + 'a>>
-        {
-            let ip = self.0;
-            Box::pin(async move { vec![(ip, IpSource::Seed)] })
-        }
-        fn measure<'a>(
-            &'a self,
-            _host: &'a str,
-            ip: IpAddr,
-            source: IpSource,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Pin>> + Send + 'a>> {
-            Box::pin(async move {
-                Some(Pin {
-                    ip,
-                    source,
-                    connect_ms: 20,
-                    first_byte_ms: 60,
-                    throughput_bps: Some(4 * 1024 * 1024),
-                    measured_at: std::time::Instant::now(),
-                })
-            })
-        }
-    }
 
     let _ = crate::gateway::tls::crypto_provider().install_default();
     let ca = LocalCaBundle::generate().unwrap();
@@ -548,8 +558,8 @@ async fn direct_fast_enough_record_carries_routed_ip() {
     );
 }
 
-/// F2：直连优先路径换 IP 重试后仍然失败时，报错要带「已换 IP 重试」，
-/// 并采用重试那一次的原因与次数。
+/// F2：直连换 IP 重试后仍然失败时，报错必须说明「换了 IP」，
+/// 并采用重试那一次的原因，而不是第一次失败时的旧原因。
 #[tokio::test]
 async fn direct_retry_exhausted_failure_reports_second_attempt() {
     use crate::core::{
@@ -558,13 +568,14 @@ async fn direct_retry_exhausted_failure_reports_second_attempt() {
         probe::Prober,
     };
     use crate::env::config::GithubIpRouting;
+    use std::net::SocketAddr;
 
-    // 让直连指向一个已关闭的本地端口：connect-err 属于选路可重试类别。
+    // 死端口：连接被拒 → connect-err，属于选路可重试类别。
     let closed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let dead = format!("http://{}/file", closed.local_addr().unwrap());
+    let dead_addr: SocketAddr = closed.local_addr().unwrap();
     drop(closed);
 
-    // 镜像一律 503：try_forward 把 5xx 当失败，保证走到 direct-and-mirrors-failed。
+    // 镜像一律 503：try_forward 把 5xx 当失败，保证落到 direct-and-mirrors-failed。
     let mirror_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let mirror_base = format!("http://{}/", mirror_listener.local_addr().unwrap());
     let mirror = tokio::spawn(async move {
@@ -592,7 +603,10 @@ async fn direct_retry_exhausted_failure_reports_second_attempt() {
         vec![MirrorNode::new("mirror", mirror_base, "test", [cap])],
         Prober::new_with_router(
             Duration::from_secs(1),
-            Some(IpRouter::new(GithubIpRouting::Always)),
+            Some(IpRouter::with_probe(
+                GithubIpRouting::Always,
+                Arc::new(StaticProbe("140.82.112.3".parse().unwrap())),
+            )),
         )
         .unwrap(),
     ));
@@ -615,15 +629,20 @@ async fn direct_retry_exhausted_failure_reports_second_attempt() {
         .await;
 
     let mut gateway = GatewayServer::new(scheduler.clone(), 0).unwrap();
+    // 白名单域名解析到死端口：直连必然 connect-err，两次都失败。
     gateway.http_client = crate::core::network::ForwardingClient::for_tests(
-        Client::builder().no_proxy().build().unwrap(),
+        Client::builder()
+            .no_proxy()
+            .resolve("raw.githubusercontent.com", dead_addr)
+            .build()
+            .unwrap(),
     );
     let response = gateway
         .route_and_forward_github(
             &Method::GET,
             "raw.githubusercontent.com",
             "/file",
-            &dead,
+            "https://raw.githubusercontent.com/file",
             &hyper::HeaderMap::new(),
             Bytes::new(),
         )
@@ -633,10 +652,91 @@ async fn direct_retry_exhausted_failure_reports_second_attempt() {
         .to_string();
     assert!(
         text.starts_with("direct forward failed（已换 IP 重试）"),
-        "a failed reroute must say it retried, got: {text}"
+        "a failed reroute must say it switched IP, got: {text}"
     );
     let all = gateway.traffic.recent(10).await;
     mirror.abort();
     assert_eq!(all[0].note, "direct-and-mirrors-failed");
     assert_eq!(all[0].status, 502);
+}
+
+/// 换不到别的 IP 时不能谎称换过：文案要如实写「未能换到其他 IP」。
+#[tokio::test]
+async fn direct_retry_without_a_new_ip_says_so() {
+    use crate::core::{github_ip::IpRouter, probe::Prober};
+    use crate::env::config::GithubIpRouting;
+    use std::net::SocketAddr;
+
+    let closed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let dead_addr: SocketAddr = closed.local_addr().unwrap();
+    drop(closed);
+
+    // 探针只认一个 IP，且已 pin 的也是它：重测后仍落在同一地址。
+    let router = IpRouter::with_probe(
+        GithubIpRouting::Always,
+        Arc::new(StaticProbe("140.82.112.3".parse().unwrap())),
+    );
+    let scheduler = Arc::new(Scheduler::new(
+        vec![],
+        Prober::new_with_router(Duration::from_secs(1), Some(router)).unwrap(),
+    ));
+    // 先种好 pin：重测后最优地址与它相同，才算「没换到别的 IP」。
+    scheduler
+        .ip_router()
+        .expect("router is attached")
+        .ensure_fresh("raw.githubusercontent.com")
+        .await
+        .expect("a pin must be measured before the request");
+    let mut gateway = GatewayServer::new(scheduler, 0).unwrap();
+    gateway.http_client = crate::core::network::ForwardingClient::for_tests(
+        Client::builder()
+            .no_proxy()
+            .resolve("raw.githubusercontent.com", dead_addr)
+            .build()
+            .unwrap(),
+    );
+    let response = gateway
+        .forward_raw(
+            &Method::GET,
+            "https://raw.githubusercontent.com/file",
+            &hyper::HeaderMap::new(),
+            DirectBody::Empty,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes())
+        .to_string();
+    assert!(
+        text.starts_with("direct forward failed（已重试，未能换到其他 IP）"),
+        "no new ip must be reported honestly, got: {text}"
+    );
+}
+
+/// 「重测选路」的目标列表：有 pin 就重测它们，已启用但一个都没有时按白名单全量测。
+#[test]
+fn refresh_targets_cover_the_whole_whitelist_when_nothing_is_pinned() {
+    let pins = vec![crate::core::github_ip::PinView {
+        host: "github.com".into(),
+        ip: "140.82.112.3".into(),
+        source: "seed",
+        connect_ms: 10,
+        first_byte_ms: 40,
+        throughput_bps: None,
+        age_secs: 1,
+        stale: false,
+    }];
+    assert_eq!(
+        GatewayServer::refresh_targets(&pins, true),
+        Some(vec!["github.com".to_string()])
+    );
+    let all = GatewayServer::refresh_targets(&[], true).expect("engaged with no pin must retest");
+    assert_eq!(
+        all.len(),
+        crate::gateway::github::GITHUB_WHITELIST_HOSTS.len()
+    );
+    assert_eq!(
+        GatewayServer::refresh_targets(&[], false),
+        None,
+        "idle routing must not be turned on by the button"
+    );
 }

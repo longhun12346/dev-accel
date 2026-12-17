@@ -99,6 +99,9 @@ impl Prober {
             .any(|o| o.reason.as_deref().is_some_and(engages_routing))
         {
             router.engage();
+            // 拨开关不产生 pin：不预热的话下一次请求还要现场选路，
+            // 用户看到的就是「已启用，等待选路结果」。
+            router.prewarm();
         } else if outcomes.iter().all(|o| o.ok) {
             router.disengage();
         }
