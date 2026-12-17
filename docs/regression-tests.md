@@ -112,6 +112,7 @@ CI 新增独立 Windows coverage job、JSON/HTML artifact 与门槛，浏览器 
 | R13 / P2 直连 RST 的恢复 | 建连后才被 RST（Windows `10054`、`ECONNRESET`、broken pipe）同样归类为 `tcp-reset` 以触发换点；GET/HEAD 且请求体可重放时换 IP 重试一次，第二次成功则不给浏览器 502；POST 等非幂等请求不重试 | `failure_markers_map_to_stable_kinds`（post-connect 分支）、`direct_recovers_from_one_reset_without_surfacing_502`、`direct_never_retries_a_post` |
 | R14 / P2 选路可观测 | 面板四态（已关闭 / 未触发 / 等待结果 / 已选路）文案互不混淆、pin 明细含 IP 与首包、日志 DIRECT 行显示命中 IP 且无 pin 的行不继承上一行、`refresh()` 重测不改模式且未启用时是 no-op、选路关闭时刷新接口返回 `routing-disabled` | `refresh_remeasures_an_engaged_pin`、`refresh_never_engages_an_idle_router`、`refresh_is_a_no_op_when_routing_is_off`、`records_carry_the_routed_ip_for_direct_requests`、`ip_refresh_api_reports_when_routing_is_disabled`、`tests/web/dashboard.test.cjs` 的三项 `regression:` 用例 |
 | R15 / P2 直连优先收尾 | 直连优先判定为够快时日志行也带选路命中 IP（`direct-fast-enough`）；换 IP 重试成功同样带 IP（`direct-rerouted`）；重试后仍失败时报错带「（已换 IP 重试）」且流量记录落在 `direct-and-mirrors-failed` | `direct_fast_enough_record_carries_routed_ip`、`direct_retry_exhausted_failure_reports_second_attempt` |
+| R16 / P2 选路预热与换点真实性 | 启动与 `engage` 后预热全部白名单域名且不改模式（`warm_all_pins_every_whitelisted_host_without_engaging`）、重复预热不重测已新鲜 pin（`warm_all_reuses_fresh_pins`）；重试前真的等选路量出新 IP，报错按「已换 IP / 未能换到其他 IP」如实措辞（`direct_retry_exhausted_failure_reports_second_attempt`、`direct_retry_without_a_new_ip_says_so`）；「重测选路」在已启用但无 pin 时按白名单全量测（`refresh_targets_cover_the_whole_whitelist_when_nothing_is_pinned`）；面板四态文案区分预选与优选（`tests/web/dashboard.test.cjs`） |
 
 原先断言“镜像 404 是权威结果”的单元测试已替换为正确的容灾契约，而非同时保留互相冲突的
 两个测试。

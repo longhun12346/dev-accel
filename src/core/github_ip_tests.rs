@@ -585,3 +585,48 @@ async fn refresh_is_a_no_op_when_routing_is_off() {
     assert!(router.refresh("github.com").await.is_none());
     assert!(router.status().await.pins.is_empty());
 }
+
+/// 预热必须覆盖全部白名单域名，且不能顺手打开 `auto`：
+/// 面板「预选但未使用」正是靠这个区分。
+#[tokio::test]
+async fn warm_all_pins_every_whitelisted_host_without_engaging() {
+    let probe = FakeProbe::new(vec!["140.82.112.3"], vec![("140.82.112.3", Some(20))]);
+    let router = IpRouter::with_probe(GithubIpRouting::Auto, probe);
+    assert!(!router.is_engaged());
+
+    router.warm_all().await;
+
+    let status = router.status().await;
+    assert_eq!(
+        status.pins.len(),
+        crate::gateway::github::GITHUB_WHITELIST_HOSTS.len(),
+        "every whitelisted host must be prewarmed"
+    );
+    assert!(
+        !router.is_engaged(),
+        "prewarming only prepares addresses; it must not enable routing"
+    );
+    assert!(
+        router.pin("github.com").await.is_none(),
+        "pins are unused while routing is idle"
+    );
+}
+
+/// 已新鲜的 pin 不能因为再来一次预热就重测：启动与 engage 都会调用它。
+#[tokio::test]
+async fn warm_all_reuses_fresh_pins() {
+    let probe = FakeProbe::new(vec!["140.82.112.3"], vec![("140.82.112.3", Some(20))]);
+    let router = IpRouter::with_probe(GithubIpRouting::Always, probe.clone());
+    router.warm_all().await;
+    let first = probe
+        .measure_calls
+        .load(std::sync::atomic::Ordering::Relaxed);
+    router.warm_all().await;
+    assert_eq!(
+        probe
+            .measure_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        first,
+        "a second prewarm must not re-measure fresh pins"
+    );
+}

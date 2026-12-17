@@ -616,8 +616,12 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       const mode = IP_MODE_LABELS[status?.mode] || status?.mode || '';
       if (!status) return '未启用（走系统 DNS）';
       if (status.mode === 'off') return '已关闭（走系统 DNS）';
-      if (!status.engaged) return `${mode}：未触发（走系统 DNS）`;
-      if (!pins.length) return `${mode}：已启用，等待选路结果`;
+      if (!status.engaged && !pins.length) return `${mode}：未触发（走系统 DNS）`;
+      if (!status.engaged) {
+        // 已预热但直连正常：这些 IP 只是备用，不参与实际请求
+        return `${mode}：已预选 ${pins.length} 个域名（直连正常，暂不使用）`;
+      }
+      if (!pins.length) return `${mode}：已启用，正在优选直连 IP`;
       const detail = pins
         .map(pin => `${pin.host} → ${pin.ip}（${pin.source}，首包 ${pin.first_byte_ms} ms${pin.stale ? '，已过期' : ''}）`)
         .join('；');
@@ -647,10 +651,13 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         const label = IP_MODE_LABELS[status.mode] || status.mode || '';
         if (status.mode === 'off') {
           modeText = '已关闭（走系统 DNS）';
-        } else if (!status.engaged) {
+        } else if (!status.engaged && !pins.length) {
           modeText = `${label}：未触发（走系统 DNS）`;
+        } else if (!status.engaged) {
+          modeText = `${label}：已预选 ${pins.length} 个域名（未使用）`;
+          modeKind = 'ok';
         } else if (!pins.length) {
-          modeText = `${label}：等待选路结果`;
+          modeText = `${label}：正在优选直连 IP`;
           modeKind = 'ok';
         } else {
           modeText = `${label}：已选路 ${pins.length} 个域名`;
@@ -667,8 +674,8 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         cell.style.color = 'var(--muted)';
         cell.style.textAlign = 'center';
         cell.textContent = status && status.engaged
-          ? '已启用，等待第一次直连请求触发选路'
-          : '选路未触发（当前走系统 DNS）';
+          ? '已启用，正在并发优选直连 IP…（全部不可用时回落系统 DNS）'
+          : '选路未触发（当前走系统 DNS，后台会预热备用 IP）';
         return;
       }
       for (const pin of pins) {
@@ -690,7 +697,15 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       try {
         const payload = await apiPost('/api/github-ip/refresh', {});
         const count = (payload.refreshed || []).length;
-        toast(count ? `已重测 ${count} 个域名` : '当前没有已选路的域名，无需重测');
+        if (payload.reason === 'routing-idle') {
+          toast('直连正常，选路未触发；如需强制选路，切到「始终」或等一次直连失败');
+        } else if (payload.reason === 'routing-disabled') {
+          toast('选路已在配置中关闭，先在 config.json 打开 github_ip_routing');
+        } else if (!count) {
+          toast('重测未选出可用直连 IP，已回落系统 DNS');
+        } else {
+          toast(`已重测 ${count} 个域名`);
+        }
       } catch (err) {
         toast('重测失败：' + err.message);
       } finally {

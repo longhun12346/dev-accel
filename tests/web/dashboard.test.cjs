@@ -93,7 +93,7 @@ test('regression: ip panel lists the routed ip and latency', async t => {
   assert.match(rows, /87 ms/, 'first-byte latency must be visible, not just the IP');
 });
 
-test('regression: ip panel distinguishes off, idle and pending states', async t => {
+test('regression: ip panel distinguishes off, idle, preselect and pending states', async t => {
   const off = await dashboard(
     t,
     { os: 'linux', system_proxy: true, autostart: true },
@@ -109,12 +109,26 @@ test('regression: ip panel distinguishes off, idle and pending states', async t 
   );
   assert.match(idle.window.document.getElementById('ip-mode').textContent, /未触发/);
 
+  // 预热完成但直连正常：pin 已经量好，只是没参与转发，文案不能写「未触发」。
+  const preselected = await dashboard(
+    t,
+    { os: 'linux', system_proxy: true, autostart: true },
+    { github_ip: { mode: 'auto', engaged: false, pins: ROUTED.pins } },
+  );
+  assert.match(
+    preselected.window.document.getElementById('ip-mode').textContent,
+    /已预选 1 个域名/,
+  );
+  assert.match(preselected.window.document.getElementById('ip-rows').textContent, /140\.82\.112\.3/);
+
+  // 已启用但还没测出结果：必须说明「正在优选」，而不是把锅甩给「等请求触发」。
   const pending = await dashboard(
     t,
     { os: 'linux', system_proxy: true, autostart: true },
     { github_ip: { mode: 'auto', engaged: true, pins: [] } },
   );
-  assert.match(pending.window.document.getElementById('ip-rows').textContent, /等待第一次直连请求/);
+  assert.match(pending.window.document.getElementById('ip-mode').textContent, /正在优选直连 IP/);
+  assert.match(pending.window.document.getElementById('ip-rows').textContent, /正在并发优选/);
 });
 
 test('regression: direct log rows show the routed ip next to DIRECT', async t => {

@@ -45,6 +45,9 @@ const MIN_THROUGHPUT_BPS: u64 = 256 * 1024;
 /// 超过这个字节数才算出了可信的吞吐，否则留空不猜
 pub(crate) const MIN_THROUGHPUT_SAMPLE: usize = 16 * 1024;
 const MEASURE_CONCURRENCY: usize = 4;
+/// 预热白名单域名时的并发上限：5 个域名串行会让最后一个等足 20 秒，
+/// 全并发又会在启动瞬间堆出二十多条探测连接。
+const PREWARM_CONCURRENCY: usize = 3;
 const PIN_TTL: Duration = Duration::from_secs(600);
 pub(crate) const DNS_TIMEOUT: Duration = Duration::from_millis(900);
 pub(crate) const DOH_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -177,29 +180,32 @@ pub struct IpRouter {
     /// 第一个域名解析慢就把其余四个一起拖过连接超时。
     refreshing: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     probe: Arc<dyn RouteProbe>,
+    /// `prewarm` 需要把 `&self` 升级成 `Arc` 才能把测量甩进后台任务；
+    /// 构造时写入，之后只读。
+    self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
 
 impl IpRouter {
-    pub fn new(mode: GithubIpRouting) -> Arc<Self> {
-        Arc::new(Self {
+    fn build(mode: GithubIpRouting, probe: Arc<dyn RouteProbe>) -> Arc<Self> {
+        let router = Arc::new(Self {
             engaged: AtomicBool::new(mode == GithubIpRouting::Always),
             mode,
             pins: RwLock::new(HashMap::new()),
             refreshing: std::sync::Mutex::new(HashMap::new()),
-            probe: Arc::new(LiveProbe),
-        })
+            probe,
+            self_weak: std::sync::OnceLock::new(),
+        });
+        let _ = router.self_weak.set(Arc::downgrade(&router));
+        router
+    }
+
+    pub fn new(mode: GithubIpRouting) -> Arc<Self> {
+        Self::build(mode, Arc::new(LiveProbe))
     }
 
     #[cfg(test)]
     pub(crate) fn with_probe(mode: GithubIpRouting, probe: Arc<dyn RouteProbe>) -> Arc<Self> {
-        let router = Self::new(mode);
-        Arc::new(Self {
-            mode: router.mode,
-            engaged: AtomicBool::new(router.engaged.load(Ordering::Relaxed)),
-            pins: RwLock::new(HashMap::new()),
-            refreshing: std::sync::Mutex::new(HashMap::new()),
-            probe,
-        })
+        Self::build(mode, probe)
     }
 
     /// 取某个域名的刷新锁（惰性创建，数量由白名单上限决定）
@@ -230,6 +236,42 @@ impl IpRouter {
     pub(crate) fn engage(&self) {
         if self.mode != GithubIpRouting::Off {
             self.engaged.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// 后台给全部白名单域名测一轮，供启动与 `engage` 之后调用。
+    ///
+    /// 不预热的话，第一个直连请求要现场等「候选采集 1.5s + 实测 2.5s」，
+    /// 面板只能写「等待选路结果」；而失败重试恰好落在这个窗口里，就会
+    /// 出现「已换 IP 重试」却根本没换到可用地址的假象。
+    pub fn prewarm(&self) {
+        if self.mode == GithubIpRouting::Off {
+            return;
+        }
+        let Some(router) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        // 非 runtime 上下文（例如单测直接构造 router）静默跳过，绝不 panic。
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move { router.warm_all().await });
+    }
+
+    /// 并发预热全部白名单域名；已新鲜的 pin 由 `ensure_fresh` 直接复用。
+    pub(crate) async fn warm_all(&self) {
+        // 先把每个域名的测量 future 收成同一种类型，再用 `buffer_unordered`
+        // 限制并发；直接对 `&'static str` 做 map 会撞上闭包的生命周期推断。
+        let jobs: Vec<_> = crate::gateway::github::GITHUB_WHITELIST_HOSTS
+            .iter()
+            .copied()
+            .map(|host| async move { self.ensure_fresh(host).await.map(|pin| (host, pin)) })
+            .collect();
+        let mut warm = stream::iter(jobs).buffer_unordered(PREWARM_CONCURRENCY);
+        while let Some(ready) = warm.next().await {
+            if let Some((host, pin)) = ready {
+                debug!(host, ip = %pin.ip, "github ip prewarmed");
+            }
         }
     }
 
