@@ -131,6 +131,27 @@ test('regression: ip panel distinguishes off, idle, preselect and pending states
   assert.match(pending.window.document.getElementById('ip-rows').textContent, /正在并发优选/);
 });
 
+test('regression: unrouted whitelist hosts stay visible when only some hosts were pinned', async t => {
+  // 真机 2026-12-17：只有 3 个域名选出了 IP，github.com 没进列表，徽标却写「已选路 3 个域名」，
+  // 看起来像全好了。缺的域名必须单独列出来并写明回落。
+  const dom = await dashboard(
+    t,
+    { os: 'linux', system_proxy: true, autostart: true },
+    {
+      github_ip: {
+        ...ROUTED,
+        unrouted: ['objects.githubusercontent.com'],
+      },
+    },
+  );
+  const doc = dom.window.document;
+  assert.match(doc.getElementById('ip-mode').textContent, /已选路 1\/2 个域名/);
+  const rows = doc.getElementById('ip-rows').textContent;
+  assert.match(rows, /140\.82\.112\.3/);
+  assert.match(rows, /objects\.githubusercontent\.com/);
+  assert.match(rows, /未选到可用 IP（回落系统 DNS）/);
+});
+
 test('regression: direct log rows show the routed ip next to DIRECT', async t => {
   const dom = await dashboard(
     t,

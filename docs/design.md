@@ -205,7 +205,7 @@ reqwest Client
 #### 缓存、失效与模式
 
 - TTL 10 分钟，**按域名单飞**（同一 host 同时只有一轮测量；早期版本用一把全局锁，会让 5 个白名单域名互相排队，第一个域名解析慢就把其余四个一起拖过连接超时）；
-- 预算是硬约束：候选采集 `CANDIDATE_BUDGET` 1.5s、实测 `MEASURE_BUDGET` 2.5s，两者之和必须明显小于 reqwest 的 `connect_timeout`（5s，含 DNS）。实测用绝对截止时间**逐项**判定，到点只放弃未完成的候选，已完成的结果照常参与排序；
+- 预算是硬约束：候选采集 `CANDIDATE_BUDGET` 1.5s、实测 `MEASURE_BUDGET` 2.5s，两者之和必须明显小于 reqwest 的 `connect_timeout`（5s，含 DNS）。实测用绝对截止时间**逐项**判定，到点只放弃未完成的候选，已完成的结果照常参与排序；**全部候选同一时刻发出**（`MEASURE_CONCURRENCY = 24`，正常情况一轮全发）：此前只并发 4 个，且候选按 IP 排序、IPv4 在前，真机上 `github.com` 的 6 个 IPv4 种子全被墙、各挂满 2s，等它们让出槽位时 2.5s 预算已经烧完，排在后面的可用 IPv6 永远轮不到——面板因此一直没有 `github.com` 的 pin（2026-12-17 真机，已记为 `dead_candidates_in_front_must_not_starve_a_working_one`）；
 - 重测失败**保留旧 pin 并标 stale**，避免抖动期直接从「固定 IP」掉到「可能被污染的解析」；
 - 请求层遇 `tcp-*` / `tls-*` 失败 → `invalidate(host)` + 退避 50 ms 重试一次，仍失败才进镜像池；这类失败不计入镜像节点账（那是加速站的账）。
 
@@ -217,7 +217,7 @@ reqwest Client
 | `off` | 完全关闭，回到系统 DNS |
 | `always` | 始终选路（怀疑解析被污染但直连偶发可用时用） |
 
-`/api/status` 的 `github_ip` 是 `{mode, engaged, pins}`：`mode` 为 `auto/off/always`，`engaged` 表示当前是否真的在选路，`pins` 里每项包含 `host / ip / source / connect_ms / first_byte_ms / throughput_bps / age_secs / stale`。只有 pin 列表时无法区分「`off`」「`auto` 未触发」「已启用但 pin 过期」三种状态，所以三者一起返回；控制台相应显示为「自动：github.com → 140.82.x.x（seed，首包 87 ms）」或「自动：未触发（走系统 DNS）」。配置只在启动时读取，改动需重启网关。
+`/api/status` 的 `github_ip` 是 `{mode, engaged, pins, unrouted}`：`unrouted` 是已启用却没选出地址的白名单域名（面板据此把「没测」和「测了没成」分开，表格里逐行显示「未选到可用 IP（回落系统 DNS）」，徽标写成「已选路 3/5 个域名」）；`mode` 为 `auto/off/always`，`engaged` 表示当前是否真的在选路，`pins` 里每项包含 `host / ip / source / connect_ms / first_byte_ms / throughput_bps / age_secs / stale`。只有 pin 列表时无法区分「`off`」「`auto` 未触发」「已启用但 pin 过期」三种状态，所以三者一起返回；控制台相应显示为「自动：github.com → 140.82.x.x（seed，首包 87 ms）」或「自动：未触发（走系统 DNS）」。配置只在启动时读取，改动需重启网关。
 
 失效路径只有一条：`send_forward` 的错误出口按「白名单 + 443」判定 `dns-fail / tcp-timeout / tcp-reset / tls-fail`，命中就 `invalidate` 并让下一次连接重测。因此网页、API、下载、镜像所有转发路径都被覆盖，而不是只有加速分支；镜像域名不命中白名单，天然不受影响。
 

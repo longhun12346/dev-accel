@@ -625,7 +625,9 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       const detail = pins
         .map(pin => `${pin.host} → ${pin.ip}（${pin.source}，首包 ${pin.first_byte_ms} ms${pin.stale ? '，已过期' : ''}）`)
         .join('；');
-      return `${mode}：${detail}`;
+      const unrouted = Array.isArray(status.unrouted) ? status.unrouted : [];
+      const gap = unrouted.length ? `；未选到：${unrouted.join('、')}` : '';
+      return `${mode}：${detail}${gap}`;
     }
 
     function renderIpRoute(status) {
@@ -645,6 +647,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       const tbody = document.getElementById('ip-rows');
       if (!modeEl || !tbody) return;
       const pins = status && Array.isArray(status.pins) ? status.pins : [];
+      const unrouted = status && Array.isArray(status.unrouted) ? status.unrouted : [];
       let modeText = '未启用';
       let modeKind = 'direct';
       if (status) {
@@ -654,14 +657,20 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         } else if (!status.engaged && !pins.length) {
           modeText = `${label}：未触发（走系统 DNS）`;
         } else if (!status.engaged) {
-          modeText = `${label}：已预选 ${pins.length} 个域名（未使用）`;
+          const total = pins.length + unrouted.length;
+          modeText = unrouted.length
+            ? `${label}：已预选 ${pins.length}/${total} 个域名（未使用）`
+            : `${label}：已预选 ${pins.length} 个域名（未使用）`;
           modeKind = 'ok';
         } else if (!pins.length) {
           modeText = `${label}：正在优选直连 IP`;
           modeKind = 'ok';
         } else {
-          modeText = `${label}：已选路 ${pins.length} 个域名`;
-          modeKind = 'ok';
+          const total = pins.length + unrouted.length;
+          modeText = unrouted.length
+            ? `${label}：已选路 ${pins.length}/${total} 个域名`
+            : `${label}：已选路 ${pins.length} 个域名`;
+          modeKind = unrouted.length ? 'direct' : 'ok';
         }
       }
       modeEl.textContent = modeText;
@@ -689,6 +698,19 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
         row.insertCell().textContent = pin.first_byte_ms + ' ms';
         row.insertCell().textContent = pin.throughput_bps ? fmtSpeed(pin.throughput_bps) : '-';
         row.insertCell().textContent = pin.age_secs + 's 前';
+      }
+      // 没选出地址的域名也要占一行：否则表格只列出成功的三个，
+      // 用户看不出 github.com 根本没进来。
+      for (const host of unrouted) {
+        const row = tbody.insertRow();
+        const hostCell = row.insertCell();
+        hostCell.textContent = host;
+        const stateCell = row.insertCell();
+        stateCell.colSpan = 6;
+        stateCell.style.color = 'var(--muted)';
+        stateCell.textContent = status && status.engaged
+          ? '未选到可用 IP（回落系统 DNS）'
+          : '尚未测出可用 IP';
       }
     }
 
