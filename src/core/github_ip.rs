@@ -501,7 +501,10 @@ fn parse_doh_answers(body: &str) -> Vec<IpAddr> {
         .map(|answers| {
             answers
                 .iter()
-                .filter(|answer| answer.get("type").and_then(|t| t.as_u64()) == Some(1))
+                // 1 = A，28 = AAAA：IPv4 被墙时 IPv6 往往是唯一通路
+                .filter(|answer| {
+                    matches!(answer.get("type").and_then(|t| t.as_u64()), Some(1 | 28))
+                })
                 .filter_map(|answer| answer.get("data").and_then(|d| d.as_str()))
                 .filter_map(|data| data.parse::<IpAddr>().ok())
                 .collect()
