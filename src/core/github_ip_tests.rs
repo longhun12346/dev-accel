@@ -128,7 +128,7 @@ fn unknown_hosts_have_no_seed() {
 }
 
 #[test]
-fn doh_answers_only_keep_a_records() {
+fn doh_answers_keep_a_and_aaaa_records() {
     let body = r#"{"Status":0,"Answer":[
         {"name":"github.com","type":1,"data":"140.82.112.3"},
         {"name":"github.com","type":28,"data":"2606:50c0:8000::153"},
@@ -137,7 +137,10 @@ fn doh_answers_only_keep_a_records() {
     ]}"#;
     assert_eq!(
         parse_doh_answers(body),
-        vec!["140.82.112.3".parse::<IpAddr>().unwrap()]
+        vec![
+            "140.82.112.3".parse::<IpAddr>().unwrap(),
+            "2606:50c0:8000::153".parse::<IpAddr>().unwrap(),
+        ]
     );
     assert!(parse_doh_answers("not json").is_empty());
     assert!(parse_doh_answers("{}").is_empty());

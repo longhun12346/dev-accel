@@ -63,13 +63,22 @@ async fn doh_candidates(host: &str) -> Vec<(IpAddr, IpSource)> {
         Ok(client) => client,
         Err(_) => return Vec::new(),
     };
-    let cloudflare_url = format!("https://1.1.1.1/dns-query?name={host}&type=A");
-    let alidns_url = format!("https://dns.alidns.com/resolve?name={host}&type=A");
-    let cloudflare = doh_query(&client, &cloudflare_url);
-    let alidns = doh_query(&client, &alidns_url);
-    let (a, b) = tokio::join!(cloudflare, alidns);
-    a.into_iter()
-        .chain(b)
+    // A 与 AAAA 都要查：真机上 github.com 的 IPv4 全被墙、IPv6 才是通的，
+    // 而有些本地解析器会直接吞掉 AAAA，只靠系统 DNS 拿不到 IPv6 候选。
+    let cloudflare_v4 = format!("https://1.1.1.1/dns-query?name={host}&type=A");
+    let cloudflare_v6 = format!("https://1.1.1.1/dns-query?name={host}&type=AAAA");
+    let alidns_v4 = format!("https://dns.alidns.com/resolve?name={host}&type=A");
+    let alidns_v6 = format!("https://dns.alidns.com/resolve?name={host}&type=AAAA");
+    let (cf4, cf6, ali4, ali6) = tokio::join!(
+        doh_query(&client, &cloudflare_v4),
+        doh_query(&client, &cloudflare_v6),
+        doh_query(&client, &alidns_v4),
+        doh_query(&client, &alidns_v6),
+    );
+    cf4.into_iter()
+        .chain(cf6)
+        .chain(ali4)
+        .chain(ali6)
         .map(|ip| (ip, IpSource::Doh))
         .collect()
 }
