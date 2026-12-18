@@ -190,15 +190,16 @@ reqwest Client
 | 来源 | 作用 | 备注 |
 | :--- | :--- | :--- |
 | 系统 DNS | 正常情况够用 | 被污染时由实测淘汰 |
-| DoH（1.1.1.1 / AliDNS） | 解析被污染时的旁路 | JSON 格式，4s 超时，并发查询，任一可用即合并；A 与 AAAA 都查（部分本地解析器会吞掉 AAAA，而 IPv6 往往是唯一通路） |
-| 编译期种子 `SEED_IPS` | DNS 全灭时兜底 | 随版本发布更新，**不从远程清单加载 IP**，避免远端篡改解析 |
+| DoH（1.1.1.1 / AliDNS / DNSPod / Google） | 解析被污染时的旁路 | JSON 格式，1.2s 超时，**8 路并发**（4 家 × A/AAAA），任一可用即合并；A 与 AAAA 都查（部分本地解析器会吞掉 AAAA，而 IPv6 往往是唯一通路）。多家并存是必要的：不同解析商给出的边缘 IP 完全不同，实测里某一家给出的整组地址在某个时段全灭，另一家给出的还能连 |
+| 编译期种子 `SEED_IPS` | DNS 全灭时兜底 | 随版本发布更新，**不从远程清单加载 IP**，避免远端篡改解析。`github.com` 除 `140.82.x` 段外还内置了 Azure 边缘段（`20.200.245.x`、`20.207.73.x`、`4.237.x` 等）：这些地址既不在系统 DNS 结果里、也不在 DoH 结果里，而真机上有整段时间只有它们连通 |
 
 所有候选一律实测，不存在「信任某来源」的捷径：
 
 1. `TcpStream::connect((ip, 443))` 记 `connect_ms`；
 2. 用固定 DNS 的临时 client 发 `GET /`（`Range: bytes=0-32767`）记 `first_byte_ms`（含 TLS 握手与服务端首字节）；
-3. 排序 `connect*0.3 + first_byte*0.7`，吞吐样本 ≥16 KiB 且低于 256 KiB/s 的候选淘汰；
-4. 全灭返回 `None`，调用方回落系统 DNS。
+3. **状态码参与判定**（`status_is_usable`）：`github.com` / `codeload.github.com` 的根路径必然给 2xx/3xx，回 4xx 说明对面不是它；静态资源域名（raw / objects / release-assets）对根路径本来就回 400，只挡 5xx。真机上曾有一个秒回 400 的地址被旧逻辑当成可用 IP 钉住，页面直接 502；
+4. 排序 `connect*0.3 + first_byte*0.7`，吞吐样本 ≥16 KiB 且低于 256 KiB/s 的候选淘汰；
+5. 全灭返回 `None`，调用方回落系统 DNS。
 
 **关键点：证书仍按原域名校验。** 固定 DNS 只影响连接到哪个 IP，SNI 与证书校验仍是 `github.com` 等白名单域名，因此被投毒的 IP 无法冒充原站。这条是本方案不引入新 MITM 风险的底线。
 
@@ -208,6 +209,7 @@ reqwest Client
 - 预算是硬约束：候选采集 `CANDIDATE_BUDGET` 1.5s、实测 `MEASURE_BUDGET` 2.5s，两者之和必须明显小于 reqwest 的 `connect_timeout`（5s，含 DNS）。实测用绝对截止时间**逐项**判定，到点只放弃未完成的候选，已完成的结果照常参与排序；**全部候选同一时刻发出**（`MEASURE_CONCURRENCY = 24`，正常情况一轮全发）：此前只并发 4 个，且候选按 IP 排序、IPv4 在前，真机上 `github.com` 的 6 个 IPv4 种子全被墙、各挂满 2s，等它们让出槽位时 2.5s 预算已经烧完，排在后面的可用 IPv6 永远轮不到——面板因此一直没有 `github.com` 的 pin（2026-12-17 真机，已记为 `dead_candidates_in_front_must_not_starve_a_working_one`）；
 - 重测失败**保留旧 pin 并标 stale**，避免抖动期直接从「固定 IP」掉到「可能被污染的解析」；
 - 请求层遇 `tcp-*` / `tls-*` 失败 → `invalidate(host)` + 退避 50 ms 重试一次，仍失败才进镜像池；这类失败不计入镜像节点账（那是加速站的账）。
+- **换点必须真的换 IP**：重测时把刚失败的那个 IP 排除在优选之外（`ensure_fresh_avoiding`）。旧逻辑重测很可能又挑回同一个地址（它只是那一瞬超时，其余候选更慢），于是「换 IP 重试」退化成原地重打，用户看到「已重试，未能换到其他 IP」后继续 502（2026-12-18 真机）。排除后若其余候选全都不通，仍退回包含它的结果，不为了让路而手上没有 IP。
 
 `config.json` 的 `github_ip_routing`：
 
