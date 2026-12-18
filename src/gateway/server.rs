@@ -1192,10 +1192,16 @@ impl GatewayServer {
         }
         let before = self.routed_ip(url).await;
         router.invalidate(&host).await;
-        let measured = tokio::time::timeout(REMEASURE_BUDGET, router.ensure_fresh(&host))
-            .await
-            .ok()
-            .flatten();
+        // 把刚失败的 IP 排除在优选之外：否则重测很可能又挑回它，
+        // 用户的 "换 IP 重试" 就退化成原地重打同一个地址。
+        let avoid = before
+            .as_deref()
+            .and_then(|ip| ip.parse::<std::net::IpAddr>().ok());
+        let measured =
+            tokio::time::timeout(REMEASURE_BUDGET, router.ensure_fresh_avoiding(&host, avoid))
+                .await
+                .ok()
+                .flatten();
         let after = measured.map(|pin| pin.ip.to_string());
         Some(Self::reroute_verdict(before.as_deref(), after.as_deref()))
     }

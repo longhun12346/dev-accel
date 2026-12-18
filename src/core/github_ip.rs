@@ -70,8 +70,25 @@ pub(crate) const SEED_IPS: &[(&str, &[&str])] = &[
             "140.82.113.3",
             "140.82.114.3",
             "140.82.116.3",
+            // 真机 26 次取样里连通率最高的一段（19/26），旧种子表没有它
+            "140.82.121.3",
             "20.205.243.166",
             "20.27.177.113",
+            // 下面是 GitHub 在 Azure 上的其它边缘段。真机实测过：
+            // 140.82.x 整段被墙的时刻，这几个里仍有能连通的，
+            // 而它们既不在系统 DNS 结果里、也不在 DoH 结果里，
+            // 只靠"解析到的地址"永远选不到它们。
+            "20.200.245.247",
+            "20.207.73.82",
+            "20.233.83.145",
+            "20.201.28.151",
+            "20.26.156.215",
+            "4.237.22.38",
+            "20.175.192.147",
+            "20.248.137.48",
+            "20.29.134.23",
+            "20.199.39.232",
+            "20.217.135.5",
         ],
     ),
     (
@@ -301,12 +318,28 @@ impl IpRouter {
 
     /// 取当前 pin，过期则重测；重测失败保留旧值（标记 stale），避免抖动期直接掉线
     pub(crate) async fn ensure_fresh(&self, host: &str) -> Option<Pin> {
+        self.ensure_fresh_avoiding(host, None).await
+    }
+
+    /// 换点专用：优先要一个**不同于 `avoid`** 的 IP。
+    ///
+    /// 请求层发现某个 IP 连不上时会先 `invalidate` 再重测，但重测很容易又挑回
+    /// 同一个 IP——它可能只是那一瞬超时，而其余候选恰好更慢。于是"换 IP 重试"
+    /// 变成原地重打同一个地址，用户看到的就是「已重试，未能换到其他 IP」后继续
+    /// 502。把刚失败的 IP 排出优选：只要还有第二个能测通的候选就换过去；
+    /// 全都测不通时才退回包含它的结果，保证手上仍有 IP 可用。
+    pub(crate) async fn ensure_fresh_avoiding(
+        &self,
+        host: &str,
+        avoid: Option<IpAddr>,
+    ) -> Option<Pin> {
         if !allowed_host(host) {
             return None;
         }
         let cached = self.pins.read().await.get(host).cloned();
         if let Some(pin) = &cached {
-            if pin.measured_at.elapsed() < PIN_TTL {
+            // 缓存里正好是刚失败的那个，就不能直接复用
+            if pin.measured_at.elapsed() < PIN_TTL && Some(pin.ip) != avoid {
                 return Some(pin.clone());
             }
         }
@@ -315,11 +348,11 @@ impl IpRouter {
         // 单飞：等锁期间可能已有别的调用刷新完成
         let cached = self.pins.read().await.get(host).cloned();
         if let Some(pin) = &cached {
-            if pin.measured_at.elapsed() < PIN_TTL {
+            if pin.measured_at.elapsed() < PIN_TTL && Some(pin.ip) != avoid {
                 return Some(pin.clone());
             }
         }
-        match self.measure_best(host).await {
+        match self.measure_best_avoiding(host, avoid).await {
             Some(pin) => {
                 debug!(host, ip = %pin.ip, source = pin.source.as_str(), first_byte_ms = pin.first_byte_ms, "github ip pin refreshed");
                 self.pins
@@ -396,7 +429,9 @@ impl IpRouter {
         }
     }
 
-    async fn measure_best(&self, host: &str) -> Option<Pin> {
+    /// `avoid` 只在"还有别的能测通"时生效：全都不通时仍把最优的那一个交出去，
+    /// 免得为了不重复而手上一个 IP 都没有。
+    async fn measure_best_avoiding(&self, host: &str, avoid: Option<IpAddr>) -> Option<Pin> {
         let candidates = self.probe.candidates(host).await;
         if candidates.is_empty() {
             return None;
@@ -419,18 +454,49 @@ impl IpRouter {
             .filter_map(|pin| async move { pin })
             .collect()
             .await;
-        measured
+        let usable: Vec<Pin> = measured
             .into_iter()
             .filter(|pin| {
                 pin.throughput_bps
                     .is_none_or(|bps| bps >= MIN_THROUGHPUT_BPS)
             })
-            .min_by_key(|pin| pin.score_ms())
+            .collect();
+        let best = |pins: &[Pin]| pins.iter().min_by_key(|pin| pin.score_ms()).cloned();
+        if let Some(avoid) = avoid {
+            let others: Vec<Pin> = usable
+                .iter()
+                .filter(|pin| pin.ip != avoid)
+                .cloned()
+                .collect();
+            if let Some(pin) = best(&others) {
+                return Some(pin);
+            }
+        }
+        best(&usable)
     }
 }
 
 fn allowed_host(host: &str) -> bool {
     crate::gateway::github::GITHUB_WHITELIST_HOSTS.contains(&host)
+}
+
+/// 实测候选时，HTTP 状态也算判定依据。
+///
+/// 能连上 TLS 却回 4xx 的地址照样拿不到页面：真机实测里解析商给回过一个
+/// 秒回 400 的地址，旧逻辑只看"连接 + 首包有没有来"，会把它钉成可用 IP，
+/// 结果是域名被钉到一个根本不出内容的地址上。
+///
+/// 但两类域名的语义不同，不能一刀切：`github.com` / `codeload.github.com`
+/// 的根路径必然给 2xx/3xx，回 4xx 就说明对面不是它；静态资源域名
+/// （raw / objects / release-assets）对根路径本来就回 400，只挡 5xx。
+pub(crate) fn status_is_usable(host: &str, status: u16) -> bool {
+    if status >= 500 {
+        return false;
+    }
+    match host {
+        "github.com" | "codeload.github.com" => status < 400,
+        _ => true,
+    }
 }
 
 fn is_public(ip: IpAddr) -> bool {

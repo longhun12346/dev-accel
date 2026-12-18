@@ -675,3 +675,88 @@ async fn warm_all_reuses_fresh_pins() {
         "a second prewarm must not re-measure fresh pins"
     );
 }
+
+/// 真机 2026-12-18：请求层发现 pin 连不上后会 `invalidate` 再重测，但重测很可能
+/// 又挑回同一个 IP（它只是那一瞬超时，其余候选更慢），于是"换 IP 重试"退化成
+/// 原地重打同一个地址，用户看到「已重试，未能换到其他 IP」后继续 502。
+/// 换点必须真的换到另一个能测通的 IP。
+#[tokio::test(start_paused = true)]
+async fn reroute_avoids_the_ip_that_just_failed() {
+    let probe = FakeProbe::new(
+        vec!["20.200.245.247", "20.207.73.82"],
+        vec![("20.200.245.247", Some(40)), ("20.207.73.82", Some(300))],
+    );
+    let router = IpRouter::with_probe(GithubIpRouting::Always, probe);
+    let first = router.ensure_fresh("github.com").await.expect("first pin");
+    assert_eq!(first.ip.to_string(), "20.200.245.247");
+
+    // 该 IP 此后连不上：请求层 invalidate，并要求换一个不同的地址
+    router.invalidate("github.com").await;
+    let avoid = Some(first.ip);
+    let second = router
+        .ensure_fresh_avoiding("github.com", avoid)
+        .await
+        .expect("the second candidate is still usable");
+    assert_eq!(
+        second.ip.to_string(),
+        "20.207.73.82",
+        "reroute must not hand back the address that just failed"
+    );
+}
+
+/// 只有那个 IP 能测通时不能为了"不重复"而交白卷：宁可再用它，
+/// 也不能把域名丢回系统 DNS——那才是 502 的来源。
+#[tokio::test(start_paused = true)]
+async fn avoid_falls_back_when_no_other_candidate_works() {
+    let probe = FakeProbe::new(
+        vec!["20.200.245.247", "20.207.73.82"],
+        vec![("20.200.245.247", Some(40)), ("20.207.73.82", None)],
+    );
+    let router = IpRouter::with_probe(GithubIpRouting::Always, probe);
+    let pin = router
+        .ensure_fresh_avoiding("github.com", Some("20.200.245.247".parse().unwrap()))
+        .await
+        .expect("the only measurable candidate must still be used");
+    assert_eq!(pin.ip.to_string(), "20.200.245.247");
+}
+
+/// 真机 2026-12-18：某解析商给出过一个秒回 400 的地址，旧逻辑只看"连上了、
+/// 首包来了"，把它钉成可用 IP，页面直接 502。状态码必须参与判定。
+#[test]
+fn status_gate_rejects_wrong_site_and_allows_static_host_root() {
+    // github.com / codeload 的根路径必然 2xx/3xx
+    assert!(status_is_usable("github.com", 200));
+    assert!(status_is_usable("github.com", 301));
+    assert!(status_is_usable("github.com", 304));
+    assert!(!status_is_usable("github.com", 400));
+    assert!(!status_is_usable("github.com", 403));
+    assert!(!status_is_usable("github.com", 404));
+    assert!(!status_is_usable("github.com", 502));
+    assert!(!status_is_usable("codeload.github.com", 400));
+
+    // 静态资源域名对根路径本来就会回 400/403/404，只挡 5xx
+    assert!(status_is_usable("raw.githubusercontent.com", 400));
+    assert!(status_is_usable("objects.githubusercontent.com", 404));
+    assert!(!status_is_usable(
+        "release-assets.githubusercontent.com",
+        503
+    ));
+}
+
+/// 真机 2026-12-18：`140.82.x` 整段被墙、而 DoH 与系统 DNS 都只给出这一段里的地址，
+/// 同时 Azure 边缘（`20.200.245.247` / `20.207.73.82`）是通的。候选池必须自带
+/// 这些"解析不到但可用"的地址，否则选路永远选不出东西。
+#[test]
+fn github_seeds_cover_more_than_one_network() {
+    let seeds = seed_ips("github.com");
+    let text: Vec<String> = seeds.iter().map(|ip| ip.to_string()).collect();
+    assert!(
+        text.iter().any(|ip| ip.starts_with("140.82.")),
+        "the Fastly-ish 140.82.x edges should stay in the pool"
+    );
+    let outside = text.iter().filter(|ip| !ip.starts_with("140.82.")).count();
+    assert!(
+        outside >= 8,
+        "github.com seeds must also cover other edges, got {outside}"
+    );
+}

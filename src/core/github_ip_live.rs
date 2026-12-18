@@ -6,9 +6,9 @@
 //! （合并、打分、预算、单飞、状态）是可测的，不该被这里的 I/O 拖低覆盖率。
 
 use super::{
-    local_candidates, merge_candidates, parse_doh_answers, IpSource, Pin, ProbeFuture, RouteProbe,
-    CANDIDATE_BUDGET, DNS_TIMEOUT, DOH_TIMEOUT, MEASURE_BODY_LIMIT, MEASURE_TIMEOUT,
-    MIN_THROUGHPUT_SAMPLE,
+    local_candidates, merge_candidates, parse_doh_answers, status_is_usable, IpSource, Pin,
+    ProbeFuture, RouteProbe, CANDIDATE_BUDGET, DNS_TIMEOUT, DOH_TIMEOUT, MEASURE_BODY_LIMIT,
+    MEASURE_TIMEOUT, MIN_THROUGHPUT_SAMPLE,
 };
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::net::{IpAddr, SocketAddr};
@@ -65,20 +65,36 @@ async fn doh_candidates(host: &str) -> Vec<(IpAddr, IpSource)> {
     };
     // A 与 AAAA 都要查：真机上 github.com 的 IPv4 全被墙、IPv6 才是通的，
     // 而有些本地解析器会直接吞掉 AAAA，只靠系统 DNS 拿不到 IPv6 候选。
+    //
+    // 服务商也要多几家：不同解析商给出的边缘 IP 完全不同（实测阿里给出的
+    // 那一组在某些时段整组不可用，而腾讯/thunders 给出的另一组还能连），
+    // 只问两家等于把候选池锁死在两家看到的地址里。
     let cloudflare_v4 = format!("https://1.1.1.1/dns-query?name={host}&type=A");
     let cloudflare_v6 = format!("https://1.1.1.1/dns-query?name={host}&type=AAAA");
     let alidns_v4 = format!("https://dns.alidns.com/resolve?name={host}&type=A");
     let alidns_v6 = format!("https://dns.alidns.com/resolve?name={host}&type=AAAA");
-    let (cf4, cf6, ali4, ali6) = tokio::join!(
+    let dnspod_v4 = format!("https://doh.pub/dns-query?name={host}&type=A");
+    let dnspod_v6 = format!("https://doh.pub/dns-query?name={host}&type=AAAA");
+    let google_v4 = format!("https://dns.google/resolve?name={host}&type=A");
+    let google_v6 = format!("https://dns.google/resolve?name={host}&type=AAAA");
+    let (cf4, cf6, ali4, ali6, dp4, dp6, g4, g6) = tokio::join!(
         doh_query(&client, &cloudflare_v4),
         doh_query(&client, &cloudflare_v6),
         doh_query(&client, &alidns_v4),
         doh_query(&client, &alidns_v6),
+        doh_query(&client, &dnspod_v4),
+        doh_query(&client, &dnspod_v6),
+        doh_query(&client, &google_v4),
+        doh_query(&client, &google_v6),
     );
     cf4.into_iter()
         .chain(cf6)
         .chain(ali4)
         .chain(ali6)
+        .chain(dp4)
+        .chain(dp6)
+        .chain(g4)
+        .chain(g6)
         .map(|ip| (ip, IpSource::Doh))
         .collect()
 }
@@ -129,6 +145,11 @@ pub(crate) async fn measure(host: &str, ip: IpAddr, source: IpSource) -> Option<
         .await
         .ok()?;
     let first_byte_ms = first.elapsed().as_millis() as u64;
+    // 状态码是候选身份的第二个证据：连得上、首包也来了，但对面根本不是这个站点
+    // （4xx/5xx），钉上去只会把域名打坏。
+    if !status_is_usable(host, resp.status().as_u16()) {
+        return None;
+    }
 
     let mut read = 0usize;
     let body_started = Instant::now();
