@@ -207,6 +207,8 @@ struct FakeProbe {
     /// 每个 IP 对应的实测吞吐；列表里没有就是 `None`（样本不足）
     throughput: Vec<(IpAddr, Option<u64>)>,
     measure_calls: std::sync::atomic::AtomicUsize,
+    /// 第二轮（吞吐实测）被调用的次数
+    deep_calls: std::sync::atomic::AtomicUsize,
     /// 第 N 次之后的实测全部失败，用来验证"重测失败保留旧 pin"
     fail_from_call: std::sync::atomic::AtomicUsize,
 }
@@ -237,6 +239,7 @@ impl FakeProbe {
                 .map(|(ip, bps)| (ip.parse().unwrap(), bps))
                 .collect(),
             measure_calls: std::sync::atomic::AtomicUsize::new(0),
+            deep_calls: std::sync::atomic::AtomicUsize::new(0),
             fail_from_call: std::sync::atomic::AtomicUsize::new(usize::MAX),
         })
     }
@@ -283,12 +286,36 @@ impl RouteProbe for FakeProbe {
             // 直到截止时间把它砍掉（真机是 2s 连接超时）。
             let latency = first_byte.map_or(Duration::from_secs(30), Duration::from_millis);
             tokio::time::sleep(latency).await;
+            // 粗筛（8KiB 样本）量不出吞吐：真实实现这一轮一律给 None
+            let _ = throughput;
             first_byte.map(|first_byte_ms| Pin {
                 ip,
                 source,
                 connect_ms: first_byte_ms / 2,
                 first_byte_ms,
-                throughput_bps: throughput,
+                throughput_bps: None,
+                measured_at: Instant::now(),
+            })
+        })
+    }
+
+    fn measure_deep<'a>(&'a self, _host: &'a str, base: &'a Pin) -> ProbeFuture<'a, Option<Pin>> {
+        self.deep_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let throughput = self
+            .throughput
+            .iter()
+            .find(|(candidate, _)| *candidate == base.ip)
+            .and_then(|(_, bps)| *bps);
+        let base = base.clone();
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            throughput.map(|bps| Pin {
+                ip: base.ip,
+                source: base.source,
+                connect_ms: base.connect_ms,
+                first_byte_ms: base.first_byte_ms,
+                throughput_bps: Some(bps),
                 measured_at: Instant::now(),
             })
         })
@@ -488,8 +515,9 @@ async fn low_throughput_candidates_lose_to_slower_but_fatter_pipes() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn throughput_above_the_floor_is_kept() {
-    // 两条都过阈值时仍按首包选，确保过滤器不是"把所有带吞吐的候选都丢掉"
+async fn faster_sustained_pipe_wins_even_with_a_slower_first_byte() {
+    // 两条都通时按连续吞吐选，不再按首包：真机上首包 0.85s 的 IP 整页能跑
+    // 32KB/s，首包 4.7s 的那个反而只有 9KB/s，按首包挑等于专挑慢的
     let probe = FakeProbe::with_throughput(
         vec!["140.82.112.3", "140.82.113.3"],
         vec![("140.82.112.3", Some(30)), ("140.82.113.3", Some(200))],
@@ -500,7 +528,70 @@ async fn throughput_above_the_floor_is_kept() {
     );
     let router = IpRouter::with_probe(GithubIpRouting::Always, probe);
     let pin = router.ensure_fresh("github.com").await.expect("issue");
-    assert_eq!(pin.ip.to_string(), "140.82.112.3");
+    assert_eq!(pin.ip.to_string(), "140.82.113.3");
+}
+
+#[tokio::test(start_paused = true)]
+async fn candidate_with_no_measured_throughput_loses_to_a_measured_pipe() {
+    // 吞吐未知 ≠ 快：样本没凑够说明它连 64KiB 都没拉完，手上有实测值的优先
+    let probe = FakeProbe::with_throughput(
+        vec!["140.82.112.3", "140.82.113.3"],
+        vec![("140.82.112.3", Some(20)), ("140.82.113.3", Some(900))],
+        vec![("140.82.113.3", Some(64 * 1024))],
+    );
+    let router = IpRouter::with_probe(GithubIpRouting::Always, probe);
+    let pin = router.ensure_fresh("github.com").await.expect("issue");
+    assert_eq!(pin.ip.to_string(), "140.82.113.3");
+}
+
+#[tokio::test(start_paused = true)]
+async fn deep_measurement_stays_within_the_shortlist() {
+    // 第二轮要为每个候选真拉 128KiB：只测粗筛前几名，否则选路自己就把流量吃光
+    let candidates = vec![
+        "140.82.112.1",
+        "140.82.112.2",
+        "140.82.112.3",
+        "140.82.112.4",
+        "140.82.112.5",
+        "140.82.112.6",
+    ];
+    let first_byte: Vec<(&str, Option<u64>)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, ip)| (*ip, Some(10 * (index as u64 + 1))))
+        .collect();
+    let throughput: Vec<(&str, Option<u64>)> = candidates
+        .iter()
+        .map(|ip| (*ip, Some(300 * 1024)))
+        .collect();
+    let probe = FakeProbe::with_throughput(candidates.clone(), first_byte, throughput);
+    let router = IpRouter::with_probe(
+        GithubIpRouting::Always,
+        Arc::clone(&probe) as Arc<FakeProbe>,
+    );
+    router.ensure_fresh("github.com").await.expect("issue");
+    assert!(
+        probe.deep_calls.load(std::sync::atomic::Ordering::Relaxed) <= MEASURE_SHORTLIST,
+        "第二轮只该覆盖 {MEASURE_SHORTLIST} 个候选"
+    );
+}
+
+#[tokio::test]
+async fn shortlist_keeps_the_lowest_latency_candidates() {
+    // 粗筛排名只看首包 / 建连：第二轮的名额必须给最可能可用的那几个
+    let pins: Vec<Pin> = (1..=6u8)
+        .map(|index| Pin {
+            ip: format!("140.82.112.{index}").parse().unwrap(),
+            source: IpSource::Seed,
+            connect_ms: 10 * index as u64,
+            first_byte_ms: 10 * index as u64,
+            throughput_bps: None,
+            measured_at: Instant::now(),
+        })
+        .collect();
+    let picked = shortlist(&pins);
+    assert_eq!(picked.len(), MEASURE_SHORTLIST);
+    assert_eq!(picked[0].ip.to_string(), "140.82.112.1");
 }
 
 #[tokio::test]

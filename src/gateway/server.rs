@@ -1266,9 +1266,11 @@ impl DirectBody {
 /// 给路由表的失效写入与 DNS 重新解析留出时间，同时不让用户等太久。
 const DIRECT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(120);
 
-/// 重试前等选路重新测完的预算。候选采集 1.5s + 单轮实测 2.5s，再留 0.5s 余量：
-/// 等不到就按「没换到新 IP」如实报错，而不是假装换过再撞一次 5s 连接超时。
-const REMEASURE_BUDGET: std::time::Duration = std::time::Duration::from_millis(4500);
+/// 重试前等选路重新测完的预算。等不到就按「没换到新 IP」如实报错，
+/// 而不是假装换过再撞一次 5s 连接超时。
+/// 换点重测的外层预算：必须覆盖「粗筛（4s）+ 吞吐实测（6s）」两段，
+/// 否则预算先到，等于把第二轮的结论一起丢掉，换点又退回按首包挑的老毛病。
+const REMEASURE_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// 一次直连请求实际尝试过的重试情况，直接决定报错文案。
 ///
