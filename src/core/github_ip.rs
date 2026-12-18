@@ -34,16 +34,25 @@ pub(crate) use live::LiveProbe;
 /// reqwest 的 connect_timeout(5s)，否则解析还没结束，连接就已经被判超时，
 /// 触发「超时 → 丢 pin → 重测」的放大回路。
 pub(crate) const CANDIDATE_BUDGET: Duration = Duration::from_millis(1500);
-/// 单轮实测的总预算：到点就拿已完成的结果排序，不丢弃
-const MEASURE_BUDGET: Duration = Duration::from_millis(2500);
+/// 第一轮（粗筛）的总预算：所有候选并行，只验证「连得上、首包来了、对面是它」。
+/// 到点就拿已完成的结果排序，不丢弃。
+const MEASURE_BUDGET: Duration = Duration::from_millis(4000);
 /// 单个候选的连接 / 请求超时
 pub(crate) const MEASURE_TIMEOUT: Duration = Duration::from_secs(2);
-/// 测吞吐时最多读这么多字节，避免为选路消耗用户流量
-pub(crate) const MEASURE_BODY_LIMIT: usize = 32 * 1024;
-/// 低于这个吞吐的候选直接淘汰（沿用探针侧的直觉阈值）
-const MIN_THROUGHPUT_BPS: u64 = 256 * 1024;
+/// 粗筛最多读这么多字节：够判首包与状态码，又不为选路烧用户流量
+pub(crate) const MEASURE_SHALLOW_LIMIT: usize = 8 * 1024;
+/// 第二轮（吞吐实测）的总预算
+pub(crate) const MEASURE_DEEP_BUDGET: Duration = Duration::from_secs(6);
+/// 第二轮最多读这么多字节。
+///
+/// 之前两轮共用一个 32KiB 样本，等于只量了「握手后第一秒」：真机上首 32KiB
+/// 能跑 44KB/s 的 IP，整页 157KB 下载只有 7–13KB/s。用户抱怨「页面打开要十几秒」
+/// 就是被这种「首包漂亮、长传塌陷」的 IP 拖的。
+pub(crate) const MEASURE_DEEP_LIMIT: usize = 128 * 1024;
 /// 超过这个字节数才算出了可信的吞吐，否则留空不猜
-pub(crate) const MIN_THROUGHPUT_SAMPLE: usize = 16 * 1024;
+pub(crate) const MIN_THROUGHPUT_SAMPLE: usize = 64 * 1024;
+/// 只有粗筛里最快的前几名才值得花流量做吞吐实测：全量做会为选路吃掉几 MB
+const MEASURE_SHORTLIST: usize = 4;
 /// 一轮实测必须让所有候选同时开跑。
 ///
 /// 之前是 4：真机上 `github.com` 的 6 个 IPv4 种子全被墙、各自挂满 2s 连接超时，
@@ -195,6 +204,9 @@ pub(crate) trait RouteProbe: Send + Sync {
         ip: IpAddr,
         source: IpSource,
     ) -> ProbeFuture<'a, Option<Pin>>;
+    /// 第二轮：对粗筛进前列的候选做连续传输实测，返回带吞吐的 `Pin`。
+    /// 失败时返回 `None`，调用方保留粗筛结果继续用。
+    fn measure_deep<'a>(&'a self, host: &'a str, base: &'a Pin) -> ProbeFuture<'a, Option<Pin>>;
 }
 
 pub struct IpRouter {
@@ -454,26 +466,87 @@ impl IpRouter {
             .filter_map(|pin| async move { pin })
             .collect()
             .await;
-        let usable: Vec<Pin> = measured
-            .into_iter()
-            .filter(|pin| {
-                pin.throughput_bps
-                    .is_none_or(|bps| bps >= MIN_THROUGHPUT_BPS)
-            })
-            .collect();
-        let best = |pins: &[Pin]| pins.iter().min_by_key(|pin| pin.score_ms()).cloned();
+        if measured.is_empty() {
+            return None;
+        }
+        let deep = self.measure_shortlist(host, &measured).await;
+        let usable = merge_deep(measured, deep);
         if let Some(avoid) = avoid {
             let others: Vec<Pin> = usable
                 .iter()
                 .filter(|pin| pin.ip != avoid)
                 .cloned()
                 .collect();
-            if let Some(pin) = best(&others) {
+            if let Some(pin) = pick_best(&others) {
                 return Some(pin);
             }
         }
-        best(&usable)
+        pick_best(&usable)
     }
+
+    /// 第二轮：只给粗筛里最快的前几名花流量做连续传输实测。
+    ///
+    /// 全量做第二轮会为选路吃掉几 MB —— 用户要的是打开页面，不是看选路表演。
+    async fn measure_shortlist(&self, host: &str, shallow: &[Pin]) -> Vec<Pin> {
+        let picks = shortlist(shallow);
+        if picks.is_empty() {
+            return Vec::new();
+        }
+        let deadline = tokio::time::Instant::now() + MEASURE_DEEP_BUDGET;
+        let probe = Arc::clone(&self.probe);
+        stream::iter(picks)
+            .map(|base| {
+                let probe = Arc::clone(&probe);
+                async move {
+                    tokio::time::timeout_at(deadline, probe.measure_deep(host, &base))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+            })
+            .buffer_unordered(MEASURE_SHORTLIST)
+            .filter_map(|pin| async move { pin })
+            .collect()
+            .await
+    }
+}
+
+/// 粗筛排序：首包与建连的加权，取前 `MEASURE_SHORTLIST` 名
+fn shortlist(pins: &[Pin]) -> Vec<Pin> {
+    let mut sorted: Vec<Pin> = pins.to_vec();
+    sorted.sort_by_key(|pin| pin.score_ms());
+    sorted.truncate(MEASURE_SHORTLIST);
+    sorted
+}
+
+/// 深度结果覆盖同名 IP 的粗筛结果，其余候选保留粗筛
+fn merge_deep(shallow: Vec<Pin>, deep: Vec<Pin>) -> Vec<Pin> {
+    shallow
+        .into_iter()
+        .map(|pin| {
+            deep.iter()
+                .find(|candidate| candidate.ip == pin.ip)
+                .cloned()
+                .unwrap_or(pin)
+        })
+        .collect()
+}
+
+/// 选优：先看连续传输实测出来的吞吐，吞吐未知（样本不足）的排在已知之后；
+/// 吞吐相同时才回到首包 / 建连打分。
+///
+/// 把吞吐放到第一位的理由来自真机数据：同一时刻 `github.com` 的候选里，
+/// 首包 4.7s 的 IP 整页 157KB 只跑 9KB/s，首包 0.85s 的那个反而 32KB/s，
+/// 而 140.82.121.3 首包 1.2s 却能跑 50KB/s。只看首包等于专门挑慢的。
+fn pick_best(pins: &[Pin]) -> Option<Pin> {
+    pins.iter()
+        .max_by(|a, b| {
+            a.throughput_bps
+                .unwrap_or(0)
+                .cmp(&b.throughput_bps.unwrap_or(0))
+                .then_with(|| b.score_ms().cmp(&a.score_ms()))
+        })
+        .cloned()
 }
 
 fn allowed_host(host: &str) -> bool {

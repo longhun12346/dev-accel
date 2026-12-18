@@ -7,8 +7,8 @@
 
 use super::{
     local_candidates, merge_candidates, parse_doh_answers, status_is_usable, IpSource, Pin,
-    ProbeFuture, RouteProbe, CANDIDATE_BUDGET, DNS_TIMEOUT, DOH_TIMEOUT, MEASURE_BODY_LIMIT,
-    MEASURE_TIMEOUT, MIN_THROUGHPUT_SAMPLE,
+    ProbeFuture, RouteProbe, CANDIDATE_BUDGET, DNS_TIMEOUT, DOH_TIMEOUT, MEASURE_DEEP_BUDGET,
+    MEASURE_DEEP_LIMIT, MEASURE_SHALLOW_LIMIT, MEASURE_TIMEOUT, MIN_THROUGHPUT_SAMPLE,
 };
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::net::{IpAddr, SocketAddr};
@@ -35,6 +35,10 @@ impl RouteProbe for LiveProbe {
         source: IpSource,
     ) -> ProbeFuture<'a, Option<Pin>> {
         Box::pin(async move { measure(host, ip, source).await })
+    }
+
+    fn measure_deep<'a>(&'a self, host: &'a str, base: &'a Pin) -> ProbeFuture<'a, Option<Pin>> {
+        Box::pin(async move { measure_deep(host, base).await })
     }
 }
 
@@ -114,7 +118,10 @@ async fn doh_query(client: &reqwest::Client, url: &str) -> Vec<IpAddr> {
     parse_doh_answers(&body)
 }
 
-/// 用固定 DNS 的临时 client 实测单个候选：证书仍按 `host` 校验
+/// 用固定 DNS 的临时 client 实测单个候选（粗筛）：连得上、首包来了、对面是它。
+///
+/// 这一轮刻意只读 8KiB：它要服务十几个候选，任务是「筛掉死地址与冒名地址」，
+/// 不是量带宽。带宽交给 `measure_deep` 在前几名上单独做。
 pub(crate) async fn measure(host: &str, ip: IpAddr, source: IpSource) -> Option<Pin> {
     let started = Instant::now();
     let tcp = tokio::time::timeout(
@@ -127,56 +134,90 @@ pub(crate) async fn measure(host: &str, ip: IpAddr, source: IpSource) -> Option<
     let connect_ms = started.elapsed().as_millis() as u64;
     drop(tcp);
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .dns_resolver(Arc::new(FixedDns(ip)))
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(MEASURE_TIMEOUT)
-        .read_timeout(MEASURE_TIMEOUT)
-        // 这里的总时限是刻意的：选路只测"首包能不能来"，不做长传输
-        .timeout(MEASURE_TIMEOUT)
-        .build()
-        .ok()?;
-    let first = Instant::now();
-    let mut resp = client
-        .get(format!("https://{host}/"))
-        .header(reqwest::header::RANGE, "bytes=0-32767")
-        .send()
-        .await
-        .ok()?;
-    let first_byte_ms = first.elapsed().as_millis() as u64;
+    let (status, first_byte_ms, _, _) =
+        fetch(host, ip, MEASURE_SHALLOW_LIMIT, MEASURE_TIMEOUT).await?;
     // 状态码是候选身份的第二个证据：连得上、首包也来了，但对面根本不是这个站点
     // （4xx/5xx），钉上去只会把域名打坏。
-    if !status_is_usable(host, resp.status().as_u16()) {
+    if !status_is_usable(host, status) {
         return None;
     }
-
-    let mut read = 0usize;
-    let body_started = Instant::now();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        read += chunk.len();
-        if read >= MEASURE_BODY_LIMIT || body_started.elapsed() >= MEASURE_TIMEOUT {
-            break;
-        }
-    }
-    let elapsed = body_started.elapsed();
-    let throughput_bps = (read >= MIN_THROUGHPUT_SAMPLE)
-        .then(|| {
-            (read as u64)
-                .saturating_mul(8)
-                .saturating_mul(1000)
-                .checked_div(elapsed.as_millis().max(1) as u64)
-        })
-        .flatten();
-
     Some(Pin {
         ip,
         source,
         connect_ms,
         first_byte_ms,
-        throughput_bps,
+        // 8KiB 样本量不出可信吞吐，留空交给第二轮
+        throughput_bps: None,
         measured_at: Instant::now(),
     })
+}
+
+/// 第二轮：在粗筛入围的地址上连续拉一段，量它**长传**能跑多快。
+///
+/// 真机上这条差别是决定性的：同一个时刻，`github.com` 的首 32KiB 都能跑
+/// 40KB/s 上下，但整页 157KB 下载速度从 7KB/s 到 50KB/s 差了七倍，
+/// 而用户感知的正是后者——只按首包挑 IP，打开页面就要十几秒。
+pub(crate) async fn measure_deep(host: &str, base: &Pin) -> Option<Pin> {
+    let (status, first_byte_ms, read, elapsed) =
+        fetch(host, base.ip, MEASURE_DEEP_LIMIT, MEASURE_DEEP_BUDGET).await?;
+    if !status_is_usable(host, status) {
+        return None;
+    }
+    // 样本不足就不猜：宁可让这个候选没有吞吐值（选优时排在有值之后），
+    // 也不能把一个 8KiB 的瞬时速度当成带宽
+    if read < MIN_THROUGHPUT_SAMPLE {
+        return None;
+    }
+    let throughput_bps = (read as u64)
+        .saturating_mul(8)
+        .saturating_mul(1000)
+        .checked_div(elapsed.as_millis().max(1) as u64)?;
+    Some(Pin {
+        ip: base.ip,
+        source: base.source,
+        connect_ms: base.connect_ms,
+        first_byte_ms,
+        throughput_bps: Some(throughput_bps),
+        measured_at: Instant::now(),
+    })
+}
+
+/// 固定 DNS 的一次 GET：返回状态码、首包耗时、读到的字节数与读耗。
+///
+/// 两个阶段只差 `limit` 与 `body_budget`，其余流程完全相同——分开写两份
+/// 很容易让「状态码校验」之类只有一份有，正是上一轮踩过的坑。
+async fn fetch(
+    host: &str,
+    ip: IpAddr,
+    limit: usize,
+    body_budget: std::time::Duration,
+) -> Option<(u16, u64, usize, std::time::Duration)> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(FixedDns(ip)))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(MEASURE_TIMEOUT)
+        .read_timeout(body_budget)
+        .build()
+        .ok()?;
+    let first = Instant::now();
+    let mut resp = client
+        .get(format!("https://{host}/"))
+        .header(reqwest::header::RANGE, format!("bytes=0-{}", limit - 1))
+        .send()
+        .await
+        .ok()?;
+    let first_byte_ms = first.elapsed().as_millis() as u64;
+    let status = resp.status().as_u16();
+    let mut read = 0usize;
+    let body_started = Instant::now();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        read += chunk.len();
+        if read >= limit || body_started.elapsed() >= body_budget {
+            break;
+        }
+    }
+    Some((status, first_byte_ms, read, body_started.elapsed()))
 }
 
 /// 把候选 IP 钉死给 reqwest 用：TLS 的 SNI 与证书校验仍然按原域名进行

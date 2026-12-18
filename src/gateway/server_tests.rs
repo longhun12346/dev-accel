@@ -447,8 +447,25 @@ impl crate::core::github_ip::RouteProbe for StaticProbe {
                 source,
                 connect_ms: 20,
                 first_byte_ms: 60,
+                throughput_bps: None,
+                measured_at: std::time::Instant::now(),
+            })
+        })
+    }
+
+    fn measure_deep<'a>(
+        &'a self,
+        _host: &'a str,
+        base: &'a crate::core::github_ip::Pin,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<crate::core::github_ip::Pin>> + Send + 'a>,
+    > {
+        let base = base.clone();
+        Box::pin(async move {
+            Some(crate::core::github_ip::Pin {
                 throughput_bps: Some(4 * 1024 * 1024),
                 measured_at: std::time::Instant::now(),
+                ..base
             })
         })
     }
