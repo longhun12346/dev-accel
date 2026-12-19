@@ -1,6 +1,6 @@
 # dev-accel 产品演进与落地规划
 
-> 更新时间：2026-11-28  
+> 更新时间：2026-12-19  
 > 目标：在已完成 Phase 1~4 核心骨架的基础上，面向 Windows 开发者真实使用场景，完整取代 `winget-accel`，打通“双击即用、流式加速、安全可逆”的完整产品闭环。
 
 ---
@@ -92,10 +92,10 @@
 
 - [x] **双层 E2E 测试体系**
   - 离线确定性 Mock E2E（`tests/e2e_mock.rs`）：覆盖容灾切换、冷却、Range 206 流式转发、Docker 401→Token→302 剥离 Auth、凭证防泄露。
-- [ ] **TODO：完成真实桌面环境验收**（逐项清单见 [`docs/desktop-acceptance.md`](desktop-acceptance.md)）
-  - macOS 登录桌面会话：验证 Keychain 根证书安装/卸载、网络 PAC 授权、菜单栏退出、SIGTERM 恢复和 Git `sslCAInfo` 回滚。
-  - Linux GNOME 桌面会话：验证 `gsettings` PAC、p11-kit 用户信任锚点、StatusNotifierItem 托盘（GNOME 扩展）、systemd 用户自启动、SIGTERM 恢复和环境变量回滚。
-  - Windows：运行 `scripts/e2e-live.ps1`，验证安装包启动、状态接口 Token、Git 配置回滚、异常退出恢复和 Docker manifest 拉取。
-  - 记录每个平台的操作系统版本、桌面环境、测试日期和结果，完成后再将此项改为 `[x]`。
+- [ ] **TODO：完成真实桌面环境验收**（逐项清单见 [`docs/desktop-acceptance.md`](desktop-acceptance.md)；Windows 11 已于 2026-12-19 通过，macOS / Linux 仍待验）
+  - macOS 登录桌面会话：验证 Keychain 根证书安装/卸载、网络 PAC 授权、菜单栏退出、SIGTERM 恢复和 Git `sslCAInfo` 回滚。（TODO）
+  - Linux GNOME 桌面会话：验证 `gsettings` PAC、p11-kit 用户信任锚点、StatusNotifierItem 托盘（GNOME 扩展）、systemd 用户自启动、SIGTERM 恢复和环境变量回滚。（TODO）
+  - [x] Windows（2026-12-19 通过，preview.11）：运行 `scripts/e2e-live.ps1` 6/6，验证便携包启动、状态接口 Token（无 token 403）、Git `http.https://github.com.proxy` 接管与回滚、强杀主进程后看门狗还原 PAC/Git、`/v2/` manifest 拉取（200）；Docker Desktop 守护进程未运行，`docker pull` 本身未执行。记录见 `docs/desktop-acceptance.md`。
+  - 记录每个平台的操作系统版本、桌面环境、测试日期和结果，三个平台都通过后再将此项改为 `[x]`。
 - [x] **Release 单文件发版优化**
   - 启用 `windows_subsystem = "windows"` 隐藏黑框（CLI 子命令自动 `AttachConsole`），LTO + `strip` + `opt-level = "z"` 精简为 ~4.1 MB 单文件。

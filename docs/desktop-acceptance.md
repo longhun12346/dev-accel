@@ -172,7 +172,9 @@
 
 ## Windows
 
-- [ ] **安装包（zip 便携包）启动**
+> 2026-12-19 在 Windows 11 企业版 LTSC 24H2（10.0.26100）上按本清单验收通过（preview.11，记录见下表）。
+
+- [x] **安装包（zip 便携包）启动**
 
   解压 `dev-accel-<tag>-windows-x86_64.zip`，双击 `dev-accel.exe`：期望无控制台黑框、托盘出现、浏览器自动打开带 token 的面板。
 
@@ -182,7 +184,7 @@
 
   回滚：托盘菜单「安全退出」。
 
-- [ ] **状态接口 Token**
+- [x] **状态接口 Token**
 
   ```powershell
   $rt = Get-Content "$env:LOCALAPPDATA\dev-accel\runtime.json" -Raw | ConvertFrom-Json
@@ -192,7 +194,7 @@
 
   期望：返回各生态节点 JSON；去掉 `X-Dev-Accel-Token` 头再请求应得 **403**（控制面守卫统一用 403 拒绝，不区分缺 token 与 token 不对）。
 
-- [ ] **Git 配置回滚**
+- [x] **Git 配置回滚**
 
   Windows 上 Git 接管写的是 `http.https://github.com.proxy`（指向本地网关），`sslCAInfo` 只在 macOS / Linux 的选路链路里使用：
 
@@ -202,7 +204,7 @@
   git config --global --get http.https://github.com.proxy   # 期望：无输出
   ```
 
-- [ ] **异常退出恢复（看门狗）**
+- [x] **异常退出恢复（看门狗）**
 
   ```powershell
   $rt = Get-Content "$env:LOCALAPPDATA\dev-accel\runtime.json" -Raw | ConvertFrom-Json
@@ -215,7 +217,7 @@
 
   回滚：`dev-accel restore`。
 
-- [ ] **`scripts/e2e-live.ps1` 全量跑通**
+- [x] **`scripts/e2e-live.ps1` 全量跑通**
 
   ```powershell
   cargo build --release
@@ -223,6 +225,7 @@
   ```
 
   期望：逐项打印 `[PASS]`（秒开启动、后台探活产出可用节点、`/api/verify` 通过、状态接口二次读取一致），脚本正常退出且不留 `dev-accel` 进程。任何一项 `[FAIL]` 都贴完整输出到验收记录里。
+  若本机已有常驻实例（占用同一个 `%LOCALAPPDATA%\dev-accel`），先设 `$env:DEV_ACCEL_HOME="$env:TEMP\da-live"` 用隔离数据目录跑，避免单实例锁冲突。
 
 - [ ] **Docker manifest 拉取**
 
@@ -236,6 +239,8 @@
 
   回滚：把 `daemon.json` 里由本程序写入的 `registry-mirrors` 删掉并重启 Docker Desktop。
 
+  > 本机验收时 Docker Desktop 守护进程未运行，`docker pull` 未执行；网关侧 `/v2/library/hello-world/manifests/latest` 已由 `e2e-live.ps1` 第 6 项验证（200，11062 B）。
+
 ## 验收记录
 
 | 平台 | 系统版本 | 桌面环境 | 日期 | 结果 | 备注 |
@@ -244,7 +249,7 @@
 | macOS（x86_64） | | | | | |
 | Linux（GNOME，Wayland） | | | | | |
 | Linux（GNOME，X11） | | | | | |
-| Windows 11 | | | | | |
+| Windows 11 | 企业版 LTSC 24H2（10.0.26100） | 资源管理器桌面会话 + 托盘 | 2026-12-19 | 通过（Docker pull 未跑） | preview.11 zip（3497855 字节，sha256 `144409c8…`）；`e2e-live.ps1` 6/6（启动 159 ms，直连探活 229 ms，`/api/verify` 200，Range 206，`/v2/` manifest 200 / 11062 B）；强杀主进程 10 s 内看门狗还原 Git proxy 与 PAC 并清掉 `runtime.json`；面板文案为「两段式实测 / 实测吞吐」；选路 5/5，页面经网关 200（1.5 s），`git ls-remote` 10.6 s。13:12–13:13 遇整段封锁窗口页面 502（已知限制），恢复后正常。Docker Desktop 守护进程未运行，故 `docker pull` 未执行 |
 
 三项全过后：
 
