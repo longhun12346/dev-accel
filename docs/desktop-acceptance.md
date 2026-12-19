@@ -6,7 +6,7 @@
 
 ## 通用准备
 
-- [ ] 在目标机上取到与 tag 一致的产物（`v0.1.0-preview.5` 的 `SHA256SUMS.txt` 可校验），或本地 `cargo build --release` 后直接用 `target/release/dev-accel`。
+- [ ] 在目标机上取到与 tag 一致的产物（Release 附带 `SHA256SUMS.txt` 可校验；`v0.1.0-preview.10` 起均按此格式发布），或本地 `cargo build --release` 后直接用 `target/release/dev-accel`。
 - [ ] 记录起点，确保不是「脏」状态：
 
   ```bash
