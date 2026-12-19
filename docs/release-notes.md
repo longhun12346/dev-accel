@@ -1,3 +1,36 @@
+# v0.1.0-preview.11
+
+这一版是打磨版：修掉「GitHub 源站偶发 429/5xx 会把直连冷却 20 分钟」的误伤，把积压的 Dependabot 依赖三合一刷新，并把面板文案、设计文档、真机验收清单与代码实际行为对齐。无新增配置项，覆盖升级即可。
+
+## 主要变化
+
+- **源站 429/5xx 不再冷却直连**（review-2026-12-16 设计观察 O1）：直连优先时源站回 429/5xx 说明直连链路本身是通的、只是源站这一次不肯给，现在只让本次请求回退镜像，不再把该能力判成「直连不可用」——此前源站偶发一次 502 会让之后 20 分钟的请求都白绕镜像。镜像也全灭时报错改为「direct forward failed: GitHub 源站返回 HTTP 5xx」并提示稍后重试，不再把人引去查系统代理 / VPN；连接被拒、TLS 失败等传输类失败的文案与冷却行为不变。
+- **面板选路卡片文案对齐「吞吐优先」**：描述改为「两段式实测（8 KiB 粗筛 + 前 4 名 128 KiB 连续传输），挑实测吞吐最快的一个」；表头「吞吐」改「实测吞吐」，状态明细与悬浮提示补上实测吞吐值（此前仍写着「挑延迟最低」）。
+- **依赖刷新（Dependabot 积压三合一）**：`socket2` 0.6.7、`tracing` 0.1.45、`tracing-appender` 0.2.6、`tracing-subscriber` 0.3.24；`softprops/action-gh-release` v3.0.6；`jsdom` 31.3.0（`tldts`/`tldts-core` 7.6.9）。
+- **文档与注释对齐实际行为**：`docs/design.md` 修正过时的取样大小（32 KiB → 8 KiB 粗筛 / 128 KiB 实测）、退避（50 ms → 120 ms）、换点预算（4.5 s → 12 s）与列表重复编号，并补「哪些域名量不出吞吐」「源站错误不冷却直连」两条边界；`docs/desktop-acceptance.md` 去掉写死的 preview.5 引用，Windows 的 Token 拒绝码改为实际返回的 403、Git 接管键改为 Windows 实际写入的 `http.https://github.com.proxy`；`docs/regression-tests.md` 增 R20；README 与源码注释同步。
+
+## 下载
+
+- Windows x86_64：ZIP 压缩包（解压后为单个 `dev-accel.exe`，无需安装）。
+- Linux x86_64：`linux-x86_64.tar.gz`，GNU/Linux 构建。
+- macOS Apple Silicon：`macos-arm64.tar.gz`。
+- macOS Intel：`macos-x86_64.tar.gz`。
+- 资产共 5 个（4 个平台包 + `SHA256SUMS.txt`）。下载后请用校验和核对完整性；它不替代代码签名或桌面真机验收。
+
+## 已知限制
+
+- **线路本身被整段封锁时，选路无能为力**：选路只能在“有一批地址仍连得通”时挑出最快的那个。真机实测中出现过十几分钟内所有已知 GitHub 边缘（含 Azure 段、IPv6、Fastly 段）同时 TCP 超时的时段，此时浏览器只会拿到 502；等封锁窗口过去，选路会自动恢复，不需要重启。
+- Windows 11 上已按 `docs/desktop-acceptance.md` 完成便携包启动、Token 守卫、Git 接管与回滚、强杀看门狗恢复及 `scripts/e2e-live.ps1` 六项真机验收（记录见该文件）；macOS / Linux 的桌面验收仍为 TODO。
+- 当前发布工作流未配置 Windows 代码签名或 macOS Developer ID 签名/公证，系统可能显示安全提示。
+- Linux 桌面集成依赖会话 D-Bus、p11-kit/systemd 等可用能力；GNOME 托盘需要相应扩展，不支持的能力不会自动启用。
+- Linux 托盘的上游依赖仍存在三个已知“停止独立维护”告警（RUSTSEC-2026-0370/0371/0372）；保留告警可见，已知漏洞与 unsound 仍阻断。
+- 日志里的选路 IP 取自路由表快照（即当时 DNS 解析结果），不是 socket 对端地址；测量后切换网络会触发重测，日志保留当时的值。
+- 浏览器打开 `github.com` 网页本身仍走直连（普通网页不经过公益镜像），链路对 TLS 干扰严重时仍可能失败，但会重试一次并在页面上给出明确原因码。
+
+升级前建议正常退出旧实例并确认接管配置已恢复，再替换二进制。如有遗留快照，请使用 `dev-accel restore`，不要手工覆盖恢复记录。
+
+---
+
 # v0.1.0-preview.10
 
 这一版修的是「页面能开了，但要等十几秒」。真机抓包量出的结论是：选路一直按首包挑 IP，而 `github.com` 的候选里首包最漂亮的往往长传最差——首 32 KiB 能跑 44 KB/s 的地址，整页 157 KiB 只有 7–13 KB/s。同一时刻另一些地址首包慢一倍，整页却能跑 32–50 KB/s。无新增依赖、无配置项变更，覆盖升级即可。
