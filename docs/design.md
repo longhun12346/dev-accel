@@ -196,11 +196,11 @@ reqwest Client
 所有候选一律实测，不存在「信任某来源」的捷径：
 
 1. `TcpStream::connect((ip, 443))` 记 `connect_ms`；
-2. 用固定 DNS 的临时 client 发 `GET /`（`Range: bytes=0-32767`）记 `first_byte_ms`（含 TLS 握手与服务端首字节）；
+2. 用固定 DNS 的临时 client 发 `GET /` 并带 `Range`（粗筛 `bytes=0-8191`，入围的再 `bytes=0-131071`），记 `first_byte_ms`（含 TLS 握手与服务端首字节）；
 3. **状态码参与判定**（`status_is_usable`）：`github.com` / `codeload.github.com` 的根路径必然给 2xx/3xx，回 4xx 说明对面不是它；静态资源域名（raw / objects / release-assets）对根路径本来就回 400，只挡 5xx。真机上曾有一个秒回 400 的地址被旧逻辑当成可用 IP 钉住，页面直接 502；
 4. 两段式实测：粗筛阶段所有候选并行，只读 8 KiB 判「连得上、首包来了、对面是它」；粗筛里首包/建连最快的前 4 名（`MEASURE_SHORTLIST`）再做一轮连续传输实测（`MEASURE_DEEP_LIMIT` 128 KiB、`MIN_THROUGHPUT_SAMPLE` 64 KiB），得到可信吞吐；
 5. 排序以**连续吞吐**为第一关键字（未知吞吐排在已知之后，说明它连 64 KiB 都没拉完），吞吐相同才回到 `connect*0.3 + first_byte*0.7`。真机数据说明为什么不能只看首包：同一时刻 `github.com` 首包 4.7s 的 IP 整页 157 KiB 只有 9 KiB/s，首包 0.85s 的 32 KiB/s，而 `140.82.121.3` 首包 1.2s 能跑 50 KiB/s——只按首包挑等于专挑慢的，页面要十几秒才出来；
-5. 全灭返回 `None`，调用方回落系统 DNS。
+6. 全灭返回 `None`，调用方回落系统 DNS。
 
 **关键点：证书仍按原域名校验。** 固定 DNS 只影响连接到哪个 IP，SNI 与证书校验仍是 `github.com` 等白名单域名，因此被投毒的 IP 无法冒充原站。这条是本方案不引入新 MITM 风险的底线。
 
@@ -209,7 +209,7 @@ reqwest Client
 - TTL 10 分钟，**按域名单飞**（同一 host 同时只有一轮测量；早期版本用一把全局锁，会让 5 个白名单域名互相排队，第一个域名解析慢就把其余四个一起拖过连接超时）；
 - 预算是硬约束：候选采集 `CANDIDATE_BUDGET` 1.5s、粗筛 `MEASURE_BUDGET` 4s、吞吐实测 `MEASURE_DEEP_BUDGET` 6s（只作用于入围的 4 个候选）。粗筛段与候选采集之和必须明显小于 reqwest 的 `connect_timeout`（5s，含 DNS）；换点重测的外层预算是 `REMEASURE_BUDGET` 12s，需要覆盖「粗筛 + 吞吐实测」两段。实测用绝对截止时间**逐项**判定，到点只放弃未完成的候选，已完成的结果照常参与排序；**全部候选同一时刻发出**（`MEASURE_CONCURRENCY = 24`，正常情况一轮全发）：此前只并发 4 个，且候选按 IP 排序、IPv4 在前，真机上 `github.com` 的 6 个 IPv4 种子全被墙、各挂满 2s，等它们让出槽位时 2.5s 预算已经烧完，排在后面的可用 IPv6 永远轮不到——面板因此一直没有 `github.com` 的 pin（2026-12-17 真机，已记为 `dead_candidates_in_front_must_not_starve_a_working_one`）；
 - 重测失败**保留旧 pin 并标 stale**，避免抖动期直接从「固定 IP」掉到「可能被污染的解析」；
-- 请求层遇 `tcp-*` / `tls-*` 失败 → `invalidate(host)` + 退避 50 ms 重试一次，仍失败才进镜像池；这类失败不计入镜像节点账（那是加速站的账）。
+- 请求层遇 `tcp-*` / `tls-*` 失败 → `invalidate(host)` + 退避 120 ms（`DIRECT_RETRY_BACKOFF`）重试一次，仍失败才进镜像池；这类失败不计入镜像节点账（那是加速站的账）。
 - **换点必须真的换 IP**：重测时把刚失败的那个 IP 排除在优选之外（`ensure_fresh_avoiding`）。旧逻辑重测很可能又挑回同一个地址（它只是那一瞬超时，其余候选更慢），于是「换 IP 重试」退化成原地重打，用户看到「已重试，未能换到其他 IP」后继续 502（2026-12-18 真机）。排除后若其余候选全都不通，仍退回包含它的结果，不为了让路而手上没有 IP。
 
 `config.json` 的 `github_ip_routing`：
@@ -220,11 +220,11 @@ reqwest Client
 | `off` | 完全关闭，回到系统 DNS |
 | `always` | 始终选路（怀疑解析被污染但直连偶发可用时用） |
 
-`/api/status` 的 `github_ip` 是 `{mode, engaged, pins, unrouted}`：`unrouted` 是已启用却没选出地址的白名单域名（面板据此把「没测」和「测了没成」分开，表格里逐行显示「未选到可用 IP（回落系统 DNS）」，徽标写成「已选路 3/5 个域名」）；`mode` 为 `auto/off/always`，`engaged` 表示当前是否真的在选路，`pins` 里每项包含 `host / ip / source / connect_ms / first_byte_ms / throughput_bps / age_secs / stale`。只有 pin 列表时无法区分「`off`」「`auto` 未触发」「已启用但 pin 过期」三种状态，所以三者一起返回；控制台相应显示为「自动：github.com → 140.82.x.x（seed，首包 87 ms）」或「自动：未触发（走系统 DNS）」。配置只在启动时读取，改动需重启网关。
+`/api/status` 的 `github_ip` 是 `{mode, engaged, pins, unrouted}`：`unrouted` 是已启用却没选出地址的白名单域名（面板据此把「没测」和「测了没成」分开，表格里逐行显示「未选到可用 IP（回落系统 DNS）」，徽标写成「已选路 3/5 个域名」）；`mode` 为 `auto/off/always`，`engaged` 表示当前是否真的在选路，`pins` 里每项包含 `host / ip / source / connect_ms / first_byte_ms / throughput_bps / age_secs / stale`。只有 pin 列表时无法区分「`off`」「`auto` 未触发」「已启用但 pin 过期」三种状态，所以三者一起返回；控制台相应显示为「自动：github.com → 140.82.x.x（seed，首包 87 ms，实测吞吐 256 KB/s）」或「自动：未触发（走系统 DNS）」。配置只在启动时读取，改动需重启网关。
 
 失效路径只有一条：`send_forward` 的错误出口按「白名单 + 443」判定 `dns-fail / tcp-timeout / tcp-reset / tls-fail`，命中就 `invalidate` 并让下一次连接重测。因此网页、API、下载、镜像所有转发路径都被覆盖，而不是只有加速分支；镜像域名不命中白名单，天然不受影响。
 
-`tcp-reset` 的判定不看阶段：`reqwest` 只在建连阶段置 `is_connect()`，建连之后被 RST 会落到 `request-err`，而这类「pin 上的 IP 已经死了」的情况必须照样换点，否则同一域名会连续 502 直到 `PIN_TTL` 到期。在此基础上 `forward_raw` 还会对幂等（GET/HEAD）且请求体可重放的直连请求重试一次：`attempt_reroute` 先 `invalidate`，再**等 `ensure_fresh` 真的量出下一个 IP**（预算 `REMEASURE_BUDGET` = 4.5s）才重连——只丢 pin 不重测的话，重试会立刻发出，要么又落在同一个坏地址上，要么让 `RouteDns` 在 5s 连接超时里现场采集候选。`DirectBody::Stream` 与非幂等方法不重试；换点不可用（无选路器 / `off` / 非白名单 / 非 443）时仍会重连一次，只是文案会写「未能换到其他 IP」而不是「已换 IP」。
+`tcp-reset` 的判定不看阶段：`reqwest` 只在建连阶段置 `is_connect()`，建连之后被 RST 会落到 `request-err`，而这类「pin 上的 IP 已经死了」的情况必须照样换点，否则同一域名会连续 502 直到 `PIN_TTL` 到期。在此基础上 `forward_raw` 还会对幂等（GET/HEAD）且请求体可重放的直连请求重试一次：`attempt_reroute` 先 `invalidate`，再**等 `ensure_fresh` 真的量出下一个 IP**（预算 `REMEASURE_BUDGET` = 12s）才重连——只丢 pin 不重测的话，重试会立刻发出，要么又落在同一个坏地址上，要么让 `RouteDns` 在 5s 连接超时里现场采集候选。`DirectBody::Stream` 与非幂等方法不重试；换点不可用（无选路器 / `off` / 非白名单 / 非 443）时仍会重连一次，只是文案会写「未能换到其他 IP」而不是「已换 IP」。
 
 #### 预热（避免「已启用却还在等选路」）
 
@@ -236,7 +236,7 @@ pin 是懒测量的：只有 `RouteDns` 处理白名单域名的解析时才会 
 
 选路结果必须能看见，否则「有没有生效」只能靠猜。因此有三处出口：
 
-- **概览面板「GitHub 直连选路」**：模式徽标区分「已关闭 / 未触发 / 已预选 N 个（未使用）/ 正在优选直连 IP / 已选路 N 个域名」五种状态，表格逐行给出域名、选路 IP、来源（seed/dns/doh）、建连、首包、吞吐与「多久前测量」；`stale` 的 pin 会额外标「已过期」。
+- **概览面板「GitHub 直连选路」**：模式徽标区分「已关闭 / 未触发 / 已预选 N 个（未使用）/ 正在优选直连 IP / 已选路 N 个域名」五种状态，表格逐行给出域名、选路 IP、来源（seed/dns/doh）、建连、首包、实测吞吐与「多久前测量」（卡片刻意写明「两段式实测、吞吐优先」，避免被读成「挑延迟最低」）；`stale` 的 pin 会额外标「已过期」。
 - **`POST /api/github-ip/refresh`**：面板「重测选路」按钮，并发重测（5 个域名串行会顶到 20 秒）。有 pin 就重测这些域名；已启用却一个 pin 都没有时按白名单全量测一轮——这正是最需要它的场景（`refresh_targets`）。未启用返回 `reason: routing-idle`（不因为点一下按钮就打开一个本来没启用的开关），配置关闭返回 `routing-disabled`。
 - **请求日志**：`TrafficRecord.ip` 记录该请求命中的 pin，DIRECT 行在徽标后显示地址（`DIRECT 140.82.112.3`）。只对直连路径填，镜像行不填；没有 pin（未启用/未触发/非白名单）时为 `null`，前端据此不加后缀而不是猜一个地址。
 
@@ -246,4 +246,6 @@ pin 是懒测量的：只有 `RouteDns` 处理白名单域名的解析时才会 
 
 - `measure()` 依赖真实 TLS 握手，暂无本地 fixture 覆盖，因此单测覆盖的是门禁、去重、排序与失效逻辑，不覆盖实测本身；
 - 种子 IP 会随 GitHub 基础设施漂移而失效，失效只影响「首启兜底」这一条路径，系统 DNS 与 DoH 正常时无关；
-- 选路不改变 `RouteDecision` 的判定顺序，只影响「直连这一步走哪个 IP」。
+- 吞吐实测要求根路径能连续读到 64 KiB：`github.com` / `codeload.github.com` 能拿到吞吐值，`raw` / `objects` / `release-assets` 的根路径回 400 且响应体很小，量不出吞吐（`throughput_bps = null`），这些域名在所有候选都未知时仍回到 `connect*0.3 + first_byte*0.7` 排序；
+- 选路不改变 `RouteDecision` 的判定顺序，只影响「直连这一步走哪个 IP」；
+- **源站 429 / 5xx 只回退、不冷却直连**：直连优先路径里 `try_forward` 把 429 / 5xx 记为 `http-<状态码>`，它说明直连链路本身是通的、只是源站这一次不肯给，所以只让本次请求回退镜像，不调用 `mark_direct_unavailable`（只有传输类失败才冷却直连，直到下一次 20 分钟周期的直连探活；否则源站偶发一次 502 会让之后二十分钟的请求都白绕镜像）。镜像也全灭时的报错按原因分支：`http-*` 显示「GitHub 源站返回 HTTP 5xx」并说明稍后重试，不再引导用户去查系统代理或 VPN。

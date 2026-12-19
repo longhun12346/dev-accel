@@ -91,6 +91,10 @@ test('regression: ip panel lists the routed ip and latency', async t => {
   assert.match(rows, /github\.com/);
   assert.match(rows, /140\.82\.112\.3/);
   assert.match(rows, /87 ms/, 'first-byte latency must be visible, not just the IP');
+  assert.match(rows, /256 KB\/s/, 'measured throughput must be visible next to latency');
+  assert.match(doc.getElementById('diag-ip-route').textContent, /实测吞吐 256 KB\/s/);
+  const headings = [...doc.querySelectorAll('#view-overview th')].map(th => th.textContent);
+  assert.ok(headings.includes('实测吞吐'), 'column must say the throughput is measured, got: ' + headings);
 });
 
 test('regression: ip panel distinguishes off, idle, preselect and pending states', async t => {

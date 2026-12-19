@@ -116,6 +116,7 @@ CI 新增独立 Windows coverage job、JSON/HTML artifact 与门槛，浏览器 
 | R17 / P2 候选不饿死 | 死候选排在前面时可用候选仍能在同一轮被实测（`dead_candidates_in_front_must_not_starve_a_working_one`，旧并发 4 下失败）；面板在只选了部分域名时显示「已选路 N/M 个域名」并列出未选到的域名与回落提示（`tests/web/dashboard.test.cjs`） |
 | R18 / P2 候选池与身份校验 | 实测必须校验 HTTP 状态码：`github.com`/`codeload` 回 4xx 不算可用（`status_gate_rejects_wrong_site_and_allows_static_host_root`），静态资源域名仍允许根路径 400、只挡 5xx；换点时排除刚失败的 IP（`reroute_avoids_the_ip_that_just_failed`），其余候选全不可用时仍退回该 IP 而不是交白卷（`avoid_falls_back_when_no_other_candidate_works`）；`github.com` 种子除 `140.82.x` 外内置 Azure 边缘段，DoH 扩到 4 家 × A/AAAA |
 | R19 / P2 长传吞吐参与选路 | 只按首包挑 IP 会挑出「握手漂亮、长传塌陷」的地址：`faster_sustained_pipe_wins_even_with_a_slower_first_byte`（两条都通时吞吐高的胜出）、`candidate_with_no_measured_throughput_loses_to_a_measured_pipe`（吞吐未知排在已知之后）、`low_throughput_candidates_lose_to_slower_but_fatter_pipes`；吞吐实测只覆盖粗筛前几名，不许为选路吃满流量（`deep_measurement_stays_within_the_shortlist`、`shortlist_keeps_the_lowest_latency_candidates`） |
+| R20 / P2 源站错误不冷却直连 | 直连优先时源站回 429/5xx 只让本次请求回退镜像，不把直连判成不可用（`origin_5xx_falls_back_to_mirror_without_cooling_direct`）；镜像也全灭时报错写明「GitHub 源站返回 HTTP 429」且不引导查代理/VPN，直连仍保持优先（`origin_5xx_error_text_names_origin_status_and_keeps_direct_preferred`）；面板选路卡片写明两段式实测与吞吐优先，表头、明细与悬浮提示都带实测吞吐（`tests/web/dashboard.test.cjs`） |
 
 原先断言“镜像 404 是权威结果”的单元测试已替换为正确的容灾契约，而非同时保留互相冲突的
 两个测试。

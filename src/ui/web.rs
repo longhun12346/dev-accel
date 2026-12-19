@@ -143,10 +143,10 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
           <span id="ip-mode" class="badge direct">未启用</span>
           <button id="btn-ip-refresh" class="btn secondary" onclick="refreshIpRoute(this)">重测选路</button>
         </div>
-        <div class="card-desc">直连 GitHub 时在本机候选 IP 里挑延迟最低的一个并短期固定；关闭或直连正常时不参与。日志里 DIRECT 行的后缀就是这个 IP。</div>
+        <div class="card-desc">直连 GitHub 时在本机候选 IP 里两段式实测（8 KiB 粗筛 + 前 4 名 128 KiB 连续传输），挑实测吞吐最快的一个并短期固定；关闭或直连正常时不参与。日志里 DIRECT 行的后缀就是这个 IP。</div>
         <table>
           <thead>
-            <tr><th>域名</th><th>选路 IP</th><th>来源</th><th>建连</th><th>首包</th><th>吞吐</th><th>测量于</th></tr>
+            <tr><th>域名</th><th>选路 IP</th><th>来源</th><th>建连</th><th>首包</th><th>实测吞吐</th><th>测量于</th></tr>
           </thead>
           <tbody id="ip-rows">
             <tr><td colspan="7" style="color:var(--muted);text-align:center;">选路未触发（当前走系统 DNS）</td></tr>
@@ -623,7 +623,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       }
       if (!pins.length) return `${mode}：已启用，正在优选直连 IP`;
       const detail = pins
-        .map(pin => `${pin.host} → ${pin.ip}（${pin.source}，首包 ${pin.first_byte_ms} ms${pin.stale ? '，已过期' : ''}）`)
+        .map(pin => `${pin.host} → ${pin.ip}（${pin.source}，首包 ${pin.first_byte_ms} ms${pin.throughput_bps ? `，实测吞吐 ${fmtSpeed(pin.throughput_bps)}` : ''}${pin.stale ? '，已过期' : ''}）`)
         .join('；');
       const unrouted = Array.isArray(status.unrouted) ? status.unrouted : [];
       const gap = unrouted.length ? `；未选到：${unrouted.join('、')}` : '';
@@ -636,7 +636,7 @@ pub const INDEX_HTML: &str = r#"<!doctype html>
       el.textContent = describeIpRoute(status);
       const pins = status && Array.isArray(status.pins) ? status.pins : [];
       el.title = pins.length
-        ? pins.map(pin => `${pin.host}: 建连 ${pin.connect_ms} ms，首包 ${pin.first_byte_ms} ms，${pin.age_secs}s 前测量`).join('\n')
+        ? pins.map(pin => `${pin.host}: 建连 ${pin.connect_ms} ms，首包 ${pin.first_byte_ms} ms，实测吞吐 ${fmtSpeed(pin.throughput_bps)}，${pin.age_secs}s 前测量`).join('\n')
         : '';
     }
 

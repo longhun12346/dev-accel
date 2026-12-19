@@ -851,7 +851,14 @@ impl GatewayServer {
                                     }
                                 }
                             } else {
-                                self.scheduler.mark_direct_unavailable(cap).await;
+                                // 源站明确回了 429 / 5xx（`http-*`）：直连链路本身是通的，
+                                // 只是这一次源站不肯给。只让本次请求回退镜像，不把该能力
+                                // 判成「直连不可用」——否则源站偶发一次 502/429，之后
+                                // 二十分钟的请求都会白绕镜像。其余原因（连接被拒、TLS
+                                // 失败、请求体被拦等）直连确实走不通，仍照旧冷却。
+                                if !is_origin_status_failure(&reason) {
+                                    self.scheduler.mark_direct_unavailable(cap).await;
+                                }
                                 direct_failure = Some((reason, RetryOutcome::NotRetried));
                             }
                         }
@@ -1229,13 +1236,24 @@ impl GatewayServer {
             RetryOutcome::NoSwitch => "（已重试，未能换到其他 IP）",
             RetryOutcome::NotRetried => "",
         };
+        // `http-<状态码>` 不是网络层失败，别把用户引去查系统代理 / VPN。
+        let (detail, hint) = match reason.strip_prefix("http-") {
+            Some(code) => (
+                format!("GitHub 源站返回 HTTP {code}"),
+                "这是 GitHub 源站给出的错误状态，不是本机网络或镜像节点的问题。\n\
+                 本次已回退镜像仍失败；稍后重试即可，直连不会被冷却。",
+            ),
+            None => (
+                reason,
+                "这是本机直连 GitHub 时的网络层失败（连接被重置或超时），不是镜像节点的问题。\n\
+                 可在面板「节点测速」重测后重试；若反复出现，请检查本机的系统代理或 VPN。",
+            ),
+        };
         Response::builder()
             .status(StatusCode::BAD_GATEWAY)
             .header(CONTENT_TYPE, "text/plain; charset=utf-8")
             .body(full_body(Bytes::from(format!(
-                "direct forward failed{retried}: {reason}\n\n\
-                 这是本机直连 GitHub 时的网络层失败（连接被重置或超时），不是镜像节点的问题。\n\
-                 可在面板「节点测速」重测后重试；若反复出现，请检查本机的系统代理或 VPN。"
+                "direct forward failed{retried}: {detail}\n\n{hint}"
             ))))
             .unwrap()
     }
@@ -1275,6 +1293,16 @@ const REMEASURE_BUDGET: std::time::Duration = std::time::Duration::from_secs(12)
 /// 一次直连请求实际尝试过的重试情况，直接决定报错文案。
 ///
 /// 不区分的话，「已换 IP 重试」会在根本没换到地址时照常出现，反而误导排查。
+/// 直连失败的原因是不是「源站明确回了错误状态」（429 / 5xx）。
+///
+/// 这类失败说明直连链路本身是通的，只是源站这一次不肯给：只让本次请求回退镜像，
+/// 不应把直连判成不可用去冷却（见 `route_and_forward_github` 的直连优先分支）。
+fn is_origin_status_failure(reason: &str) -> bool {
+    reason
+        .strip_prefix("http-")
+        .is_some_and(|code| code.parse::<u16>().is_ok())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RetryOutcome {
     /// 没有重试：非幂等请求，或这类错误不值得再试
