@@ -190,24 +190,28 @@
   Invoke-RestMethod -Headers @{ "X-Dev-Accel-Token" = $token } "http://127.0.0.1:18080/api/status" | ConvertTo-Json -Depth 3 | Select-Object -First 20
   ```
 
-  期望：返回各生态节点 JSON；去掉 `X-Dev-Accel-Token` 头再请求应得 401。
+  期望：返回各生态节点 JSON；去掉 `X-Dev-Accel-Token` 头再请求应得 **403**（控制面守卫统一用 403 拒绝，不区分缺 token 与 token 不对）。
 
 - [ ] **Git 配置回滚**
 
+  Windows 上 Git 接管写的是 `http.https://github.com.proxy`（指向本地网关），`sslCAInfo` 只在 macOS / Linux 的选路链路里使用：
+
   ```powershell
-  git config --global --get http.https://github.com.sslCAInfo   # 接管期：指向 ca\root-ca.crt
+  git config --global --get http.https://github.com.proxy   # 接管期：http://127.0.0.1:18080
   # 退出程序后：
-  git config --global --get http.https://github.com.sslCAInfo   # 期望：无输出
+  git config --global --get http.https://github.com.proxy   # 期望：无输出
   ```
 
 - [ ] **异常退出恢复（看门狗）**
 
   ```powershell
-  Stop-Process -Name dev-accel -Force; Start-Sleep -Seconds 8
-  git config --global --get http.https://github.com.sslCAInfo
+  $rt = Get-Content "$env:LOCALAPPDATA\dev-accel\runtime.json" -Raw | ConvertFrom-Json
+  Stop-Process -Id $rt.pid -Force; Start-Sleep -Seconds 8   # 只杀主进程，别按名字连看门狗一起杀
+  git config --global --get http.https://github.com.proxy
+  (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings').AutoConfigURL
   ```
 
-  期望：强杀主进程后，看门狗子进程在若干秒内把 Git 配置与系统代理还原；`git config` 无输出。
+  期望：强杀主进程后，看门狗子进程在若干秒内把 Git 配置与系统代理还原；两条命令应均无输出，且 `Get-Process dev-accel` 为空。
 
   回滚：`dev-accel restore`。
 
