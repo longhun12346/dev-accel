@@ -10,7 +10,7 @@
     "node": "^24.15.0 || >=26"
   },
   "devDependencies": {
-    "@playwright/test": "1.66.0",
+    "@playwright/test": "1.66.1",
     "jsdom": "31.3.0"
   }
 }
